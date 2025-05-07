@@ -1,0 +1,15 @@
+
+configuration:
+  profile: "test profile"
+  region: "eu-west-1"
+
+urls:
+  - url: "https://test1.example.com"
+    domain: "test1.example.com"
+    cert_pem: "example.com_fullchain.pem"
+    cert_key: "example.com_privkey.pem"
+    
+  - url: "https://test2.example.com"
+    domain: "test2.example.com"
+    cert_pem: "example.com_fullchain.pem"
+    cert_key: "example.com_privkey.pem"
