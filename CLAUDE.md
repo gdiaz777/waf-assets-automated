@@ -10,14 +10,18 @@ For the workspace-wide context (stack, shared API patterns, hybrid cert encrypti
 
 | File | Purpose |
 |------|---------|
-| `deploy-assets-checkpoint-waf-saas.ts` | Creates each asset in `assets.yaml`. Picks BYOC or CPManaged from the `owncertificate` flag. Pre-flights `validateName`. Single publish+enforce at end of batch. |
+| `lib/waf-api.ts` | Shared API client used by the three scripts: login/token renewal, timeouts, error handling, retries, task polling, `publishAndEnforce`, `guardedMutation`, YAML/profile helpers, logger. **Put API plumbing here, not in the scripts.** |
+| `deploy-assets-checkpoint-waf-saas.ts` | Validates `assets.yaml`, builds a plan against the tenant (CREATE / EXISTS / HOST / CONFLICT), creates assets (BYOC or CPManaged from `owncertificate`), adds/updates the Host header. `--dry-run`, `--no-enforce`. Single publish+enforce at end of batch. |
 | `upload-certificate-checkpoint-wafsaas.ts` | BYOC certs from `certificates.yaml`. Modes `upload` (`createSaasCertificate`, PEM or PFX), `apply` (`linkSaasCertificate`, incl. reusing existing certs) and `all` (default). Hybrid AES-CBC + RSA-OAEP encryption of the private key. Single publish+enforce at end, `--no-enforce` to defer. |
-| `enforce-checkpoint-wafsaas.ts` | Standalone helper — `asyncPublishChanges` + `enforcePolicy` + `waitForTask`. Use when the portal shows *"Certificate issued. Enforce policy to proceed."* or to apply any leftover pending session. |
+| `enforce-checkpoint-wafsaas.ts` | Standalone helper — publishes the draft if any, enforces if anything is pending. `--status` (read-only), `--force` (enforce even if nothing is reported pending, e.g. *"Certificate issued. Enforce policy to proceed."*). |
+| `tests/` | `deno test -A tests/` — offline (mock API + throwaway PKI). `TEST-PLAN.md` lists offline and live cases with results. |
 | `assets.yaml` | Asset definitions. See below. |
 | `certificates.yaml` | Certificate definitions. See below. |
 | `.env` | Secrets (`WAFAUTHURL` / `WAFKEY` / `WAFSECRET`). Gitignored. |
 | `*.pem`, `*.key`, `*.crt`, `*.cer`, `*.pfx` | Certificate material. Gitignored. |
-| `*_deploy-assets_output.log`, `*_upload-certificates_output.log` | Per-run append-only logs. Gitignored. |
+| `*_deploy-assets_output.log`, `*_upload-certificates_output.log`, `*_enforce_output.log` | Per-run append-only logs. Gitignored. |
+
+Exit codes (all scripts): `0` OK / nothing to do, `1` some item, conflict or publish/enforce failed, `2` config/usage error (nothing touched).
 
 ---
 
@@ -48,14 +52,14 @@ configuration:
 
 assets:
   - name: "<asset_name>"           # unique asset name
-    domain: "<url1, url2, ...>"    # comma-separated https://… URLs
+    domain: "<url1, url2, ...>"    # comma-separated https://… URLs, or a YAML list
     owncertificate: <true|false>   # true → BYOC, false → CPManaged
     upstream: "<upstream_url>"     # backend the WAF forwards to
     host: "<optional_host_value>"  # optional Host header rewrite (added via
                                    # updateWebApplicationProxySetting)
 ```
 
-When `host` is set, the script applies it after creation by sending two proxy items: `isSetHeader=true` and `setHeader=Host:<value>`. A failure on Host header does NOT undo the asset creation — both outcomes are logged separately.
+When `host` is set, the script applies it after creation by sending two proxy items: `isSetHeader=true` and `setHeader=Host:<value>`. On an existing asset whose Host differs, the items are updated (plan line `HOST`). A failure on Host header does NOT undo the asset creation — both outcomes are logged separately.
 
 ---
 
@@ -87,15 +91,17 @@ Legacy `urls:` (url/domain/cert_pem/cert_key) is still accepted and converted; e
 
 ### `deploy-assets-checkpoint-waf-saas.ts`
 
-- **Skips existing assets** by name (case-sensitive exact match via `getWafAssets` + filter).
-- **Pre-flights `validateName(name, "Asset")`** — fails fast if another object type already reserved the name.
+- **Validation before any API call** (`validateAssets`): invalid entries are skipped with an error, the rest go on. URLs normalised (lowercase host, no trailing `/`); duplicates of name/URL inside the YAML rejected; `owncertificate` must be a real boolean.
+- **Plan** (`buildPlan`, pure + unit-tested): `CREATE`; `EXISTS` (by exact name — upstream/URL drift is only **warned**, never changed); `HOST` (Host header differs → update); `CONFLICT` (URL owned by another asset → not created). `--dry-run` prints the plan and stops.
+- **Region**: the profile's real region from `ConfigProfiles` is used; a different `configuration.region` is warned and ignored.
+- **`validateName(name, type: Asset)`** only returns false for a name already taken by another *asset* — practice/profile names are accepted. Mostly a race guard, since existing names are already `EXISTS`.
 - **`newAssetByWizard` quirks**: the wizard body mirrors what the portal posts. Defaults applied:
   - `stage: "Staging"`, `state: "Active"`.
   - Source identification via `XForwardedFor` (override if the asset sits behind a different proxy).
   - Default practices: WebApplication (Learn + WebAttacks AccordingToPractice + IPS AccordingToPractice), APIProtection (all Disabled), AIGuard (Disabled).
-- **Host header rewrite** is invoked **after** asset creation via `updateWebApplicationProxySetting` — only when the YAML provides `host`.
-- **Single publish/enforce** at the end. Run unconditionally so any pending session from a prior failed run also lands.
-- **Rollback**: if `publishAndEnforce` fails, `discardChanges` is called and the failure is logged.
+- **Single publish/enforce** at the end, via `client.publishAndEnforce()` — publishes only if the draft has changes, enforces if anything is pending; nothing pending → no publish/enforce.
+- **Pre-existing draft** (someone in the portal / previous failed run): warned; it gets published with ours and is never auto-discarded.
+- **Rollback**: if publish fails and nothing was published and there was no pre-existing draft, `discardChanges`.
 
 ### `upload-certificate-checkpoint-wafsaas.ts`
 
@@ -108,14 +114,24 @@ Legacy `urls:` (url/domain/cert_pem/cert_key) is still accepted and converted; e
 - **Apply by name** finds the cert on the platform by leaf comparison, so it works for certs uploaded in another run or from the portal.
 - **Publish is awaited via the `PublishPolicy` task** (as the portal does), not `getUnenforcedPublishedSessions`; enforcing before that task finishes enforces the old state ("Certificate issued. Enforce policy to proceed").
 - **Local validation + normalisation before any API call** (`prepareMaterial`, `certCovers`, openssl CLI): leaf = cert matching the key, chain rebuilt by subject/issuer (wrong order OK, unrelated certs dropped), validity dates, SAN covers the domain (wildcard = one label). Output canonical: LF, key in PKCS#8. Self-signed / leaf-only / < 30 days / reordered are warnings. Tested with RSA + ECDSA (LE), PKCS#1, `EC PARAMETERS`+`EC PRIVATE KEY`, CRLF, reversed chain, legacy and password-less PFX.
-- **Token**: the JWT lasts 30 min (`expiresIn: 1800`). `gql()` renews it 2 min before expiry and retries once on 401.
+- **Token**: handled by `lib/waf-api.ts` (renewal 2 min before the 30-min expiry, one retry on 401).
+- **`certificate_id` in `apply:` is verified** against `listSaasCertificates(domain, region)` before linking: an unknown id makes `linkSaasCertificate` fail with "This is embarrassing…" **and unlink the domain from its current cert in the draft** (observed Dec 2026). `guardedMutation` is the safety net for any such residue: the run does not publish and discards its draft when no foreign changes were there.
+- **`listSaasCertificates` filters**: always pass `region`; the `domain` filter alone returns nothing for wildcard certs.
 - **Backend behaviour observed in tests (Dec 2026)**: accepts self-signed certs; accepts a `domain` in `createSaasCertificate` that is not an asset; de-duplicates (creating an already-uploaded cert returns the existing id); expired cert → opaque "failed-add-sensitive-field / This is embarrassing"; unknown `certificateId` in link → "internal-server-error"; link to a non-asset domain → `domain-not-found`. `listSaasCertificates.domains` is the reliable way to see what is linked where (`getDeployment.certificateFingerprint` is not a plain hash of the cert).
 - **Re-runs are idempotent**: upload skipped when the leaf is already there; apply skipped when already linked; nothing changed → no publish/enforce.
 - A failure in one cert/link does NOT abort the batch.
 
 ### `enforce-checkpoint-wafsaas.ts`
 
-- The smallest tool — just login + `asyncPublishChanges` + `waitForPublishedSession` (best-effort, never gates) + `enforcePolicy` + `waitForTask`. Run when the portal shows pending changes that no script applied.
+- Thin wrapper over `client.publishAndEnforce({ force })`: draft → publish (wait `PublishPolicy` task) → enforce (wait `EnforcePolicy` task); only "published, not enforced" → enforce only; nothing → nothing (unless `--force`). `--status` is read-only.
+
+### `lib/waf-api.ts`
+
+- Queries retried on network errors / 5xx; **mutations never** (could duplicate). Exception: *"current session is publishing"* (another publish running with the same API key — blocks e.g. `listSaasCertificates`, not `getWafAssets`/`sessionStatus`) is rejected before processing, so every operation waits and retries (5 s × 12).
+- GraphQL errors come with HTTP 200 → thrown as `WafApiError` (with `extensions.code`). Gateway HTML / non-JSON → clear error.
+- `waitForTask` never treats a polling error as "done"; gives up after 5 consecutive errors or the timeout.
+- `guardedMutation(what, fn)`: failure = throw / `null` / `false` (`void` = success). On failure compares the draft count before/after; growth (or unknown) sets `client.dirty`, and scripts must not publish a dirty run.
+- **CPManaged certs** stay `PENDING_VALIDATION` with `validationRecord: null` in `listSaasCertificates` until DNS validation is done in the portal — the scripts do not handle that step.
 
 ---
 

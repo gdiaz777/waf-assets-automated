@@ -13,6 +13,7 @@
 # Run logs
 *_deploy-assets_output.log
 *_upload-certificates_output.log
+*_enforce_output.log
 
 # Editor / OS
 .DS_Store
