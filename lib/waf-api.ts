@@ -541,3 +541,43 @@ function snippet(v: unknown): string {
 function firstCode(body: any): string | undefined {
     return body?.errors?.[0]?.extensions?.code;
 }
+
+// End of a run that made changes item by item (upload / apply): never
+// publishes a dirty run, honours --no-enforce, publishes + enforces once
+// otherwise, and rolls back when that fails and the draft was only ours.
+// Returns the problems to add to the run's failure count.
+export async function finishRun(
+    client: WafClient,
+    opts: { changed: boolean; noEnforce: boolean; draftBefore: number; enforceHint: string },
+): Promise<string[]> {
+    const log = client.log;
+    const discardIfOurs = async () => {
+        if (opts.draftBefore === 0) {
+            log.warn("Discarding this run's draft (successful items included). Fix the errors and re-run: completed items are skipped.");
+            try { await client.discardChanges(); } catch (e) { log.error(`discardChanges failed: ${(e as Error).message}`); }
+        } else {
+            log.warn("Draft left as is (it also contains changes not made by this run). Review it in the portal before publishing.");
+        }
+    };
+    if (client.dirty) {
+        log.error("A failed call left changes in the draft — NOT publishing.");
+        await discardIfOurs();
+        return ["a failed call left changes in the draft — not published"];
+    }
+    if (!opts.changed) {
+        log.info("No changes in this run — skipping publish/enforce.");
+        return [];
+    }
+    if (opts.noEnforce) {
+        log.info(`--no-enforce: changes left pending. ${opts.enforceHint}`);
+        return [];
+    }
+    const r = await client.publishAndEnforce();
+    if (r.ok) {
+        log.info(`Publish/enforce: ${r.reason}`);
+        return [];
+    }
+    log.error(`Publish/enforce failed: ${r.reason}`);
+    if (!r.published) await discardIfOurs();
+    return [`publish/enforce: ${r.reason}`];
+}

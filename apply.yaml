@@ -1,0 +1,29 @@
+configuration:
+  profile: "test profile"
+  region: "eu-west-1"
+
+# ---------------------------------------------------------------------------
+# Used by apply-certificates-checkpoint-wafsaas.ts (linkSaasCertificate).
+# Links certificates ALREADY on the platform to asset domains. No certificate
+# files or private keys are needed.
+#
+#   domain         → asset domain (hostname, not a URL).
+#   certificate    → the certificate's name as shown in the portal: the
+#                    `name` used in certificates.yaml, or the name of a
+#                    certificate uploaded by hand in the portal
+#                    (e.g. "fullchain.pem_06-May-2026_20:24:34"). Case-sensitive.
+#   certificate_id → alternative: its certificateId (UUID).
+#
+# Checked before any change: the certificate exists, is an uploaded (BYOC)
+# one, covers the domain and is not expired, and the domain belongs to an
+# asset. Linking a domain to another certificate replaces the previous one
+# (shown as "replaces …" in the plan). Re-running is idempotent.
+# Preview with --dry-run.
+# ---------------------------------------------------------------------------
+apply:
+  - domain: "app1.example.com"
+    certificate: "wildcard-example-2026"
+  - domain: "app2.example.com"
+    certificate: "wildcard-example-2026"
+  # - domain: "app5.example.com"
+  #   certificate_id: "00000000-0000-0000-0000-000000000000"

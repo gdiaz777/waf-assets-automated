@@ -71,7 +71,20 @@ Legend: ✅ favourable path · ❌ unfavourable path (the expected result is a c
 | V3 | `domain` as a comma string or a YAML list | ✅ | pass |
 | V4 | `buildPlan`: create / skip / drift warning / Host update / URL conflict with another asset | ✅/❌ | pass |
 
-**Offline total: 48/48 pass.**
+## 3b. Offline: `tests/apply_plan_test.ts` (apply plan + certificates.yaml)
+
+| # | Case | Type | Result |
+|---|------|------|--------|
+| P1 | Link by portal name; the plan reports which certificate it replaces | ✅ | pass |
+| P2 | Link by `certificate_id`; domain normalised (case, trailing dot) | ✅ | pass |
+| P3 | Already linked → SKIP | ✅ | pass |
+| P4 | Certificate uploaded from the portal, found by its portal name (`fullchain.pem_06-May-…`) | ✅ | pass |
+| P5 | 14 unfavourable cases, each an error that is never sent to the API: missing domain, URL instead of hostname, invalid hostname, neither or both of `certificate` / `certificate_id`, domain that is not an asset, unknown name, wrong case (*did you mean*), unknown id, two certificates with the same name, CPManaged certificate, SAN not covering the domain, wildcard two labels deep, not ISSUED | ❌ | pass |
+| P6 | Same domain twice: the second is an error, the rest unaffected | ❌ | pass |
+| P7 | Without the asset list the domain check is skipped; `apply:` not a list | ✅/❌ | pass |
+| P8 | `certificates.yaml`: valid; old format (`apply:` / `urls:`), empty list, duplicate names → ConfigError | ✅/❌ | pass |
+
+**Offline total: 58/58 pass.**
 
 ---
 
@@ -114,7 +127,7 @@ Legend: ✅ favourable path · ❌ unfavourable path (the expected result is a c
 | L-E4 | Only published-not-enforced (published through the lib without enforce) | enforce only (no new publish), then 0/0 | ✅ |
 | L-E5 | Draft changes | publish → enforce, then 0/0 | ✅ ~23 s |
 
-## 7. Live: `upload-certificate-checkpoint-wafsaas.ts` (regression after the move to the lib)
+## 7. Live: certificate upload + apply (single script, before the split — see section 9 for the split scripts)
 
 | # | Case | Expected | Result |
 |---|------|----------|--------|
@@ -132,6 +145,26 @@ Legend: ✅ favourable path · ❌ unfavourable path (the expected result is a c
 | L-U9 | Run the same upload + apply again | upload and apply `SKIPPED`, no API call, no publish | ✅ |
 | L-U10 | Force a second real `createSaasCertificate` with the same certificate and name | backend: *"This certificate is already assigned to … No new certificate was added."*; draft untouched | ✅ |
 | L-U11 | A **different** certificate under an existing name | backend: *"Custom object with name 'x' already exist"* → script explains that names must be unique and that renewals need a new name; exit 1 | ✅ |
+
+## 9. Live: split scripts (`upload-certificates-…` + `apply-certificates-…`)
+
+Two new BYOC assets (`a.qa`, `b.qa`) and two Let's Encrypt wildcards `*.qa.example.net`: the first one, and a "renewal" with a new key.
+
+| # | Case | Expected | Result |
+|---|------|----------|--------|
+| L-S1 | `certificates.yaml` in the old format (with `apply:`) | exit 2, message saying to move the entries to `apply.yaml` | ✅ |
+| L-S1b | Unknown flag for apply / `apply.yaml` missing | exit 2 | ✅ |
+| L-S2 | `upload --no-enforce` | uploaded under its YAML name, 2 draft changes left | ✅ |
+| L-S3 | `apply --dry-run` (2 domains by name) | plan: 2 × LINK, nothing changed | ✅ |
+| L-S4 | `apply` | 2 links, **one** publish + enforce that also includes the pending upload; 0/0 after | ✅ |
+| L-S5 | Rerun upload and apply | upload SKIPPED; apply 2 × SKIP; no publish | ✅ |
+| L-S6 | apply with errors (execute mode): unknown name, wrong case, duplicate domain, certificate not covering the domain, non-asset domain, URL, both/neither of `certificate` / `certificate_id` | every one reported in the plan, nothing sent, no publish, exit 1, draft 0 | ✅ |
+| L-S6b | Unknown `certificate_id` on a real asset; CPManaged certificate by id; certificate **uploaded by hand in the portal**, referenced by its portal name (one domain it does not cover, one already linked) | no certificate with that id / CPManaged refused / found by portal name: "does not cover" and SKIP | ✅ |
+| L-S7a | Renewal: new certificate uploaded under the **same** name | refused; message explains that names are unique and a renewal needs a new name | ✅ |
+| L-S7b | Renewal: new name, `--no-enforce` | uploaded | ✅ |
+| L-S7c | `apply.yaml` pointed to the new name, `--dry-run` | 2 × `LINK … (replaces "qa-wild")` | ✅ |
+| L-S7d | `apply` | linked, one publish + enforce for upload and links | ✅ |
+| L-S8 | TLS with SNI on both WAF endpoints after `getDeployment` goes from `UPDATING` to `READY` | serves the **renewed** certificate (serial matches the new file) | ✅ |
 
 ## 8. Live: concurrency
 
@@ -151,3 +184,4 @@ Legend: ✅ favourable path · ❌ unfavourable path (the expected result is a c
 3. **`validateName`** only checks names among assets.
 4. **`listSaasCertificates`** must be given `region`: with the `domain` filter alone, wildcard certificates are not returned.
 5. **Certificate names are unique on the platform.** Since the YAML `name` became the name shown in the portal, renewing under the same name fails. This is documented, and the script's error message says to use a new name.
+6. **An expired certificate keeps the status `ISSUED`** in `listSaasCertificates`. The apply plan therefore checks `expirationDate`.

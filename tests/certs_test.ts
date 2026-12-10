@@ -3,7 +3,7 @@
 // CLI in a temp dir, so no real certificate is needed.
 // Run: deno test -A tests/
 import { assert, assertEquals, assertMatch, assertRejects } from "jsr:@std/assert";
-import { certCovers, loadCertificate, pemBody, pemCerts } from "../upload-certificate-checkpoint-wafsaas.ts";
+import { certCovers, loadCertificate, pemBody, pemCerts } from "../lib/certs.ts";
 
 async function openssl(args: string[], cwd: string, stdin?: string) {
     const child = new Deno.Command("openssl", { args, cwd, stdin: stdin ? "piped" : "null", stdout: "piped", stderr: "piped" }).spawn();
