@@ -4,9 +4,10 @@ configuration:
 
 # ---------------------------------------------------------------------------
 # certificates: what `upload` creates on the platform (createSaasCertificate).
-#   name    → free label you choose, ONLY used inside this file to reference
-#             the certificate from `apply:`. It is not sent to the platform
-#             and does not have to match the name shown in the portal.
+#   name    → the certificate's name in the portal, chosen by you, and the
+#             reference used by `apply:`. It must be UNIQUE on the platform:
+#             when renewing, give the new certificate a new name
+#             (e.g. "wildcard-example-2027") and point `apply:` to it.
 #   domain  → an EXISTING asset domain covered by the cert's SAN. The API
 #             requires it, but it does NOT link the cert (that is `apply`).
 #   PEM:    cert_pem (fullchain: leaf + intermediates) + cert_key (no passphrase)
