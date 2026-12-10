@@ -10,6 +10,8 @@ This repository contains four Deno/TypeScript scripts to automate the management
 - `apply-certificates-checkpoint-wafsaas.ts` — links certificates already on the platform to asset domains, from `apply.yaml`. Certificates are referenced by their name in the portal; no certificate files or keys needed.
 - `enforce-checkpoint-wafsaas.ts` — standalone publish + enforce helper, useful to apply pending changes left from a previous run (e.g. when the portal shows *"Certificate issued. Enforce policy to proceed."*).
 
+> **Python version**: the same tool is also available as a Python command (`waf-assets deploy|upload|apply|enforce`) in [`python/`](python/README.md), with the same YAML files and behaviour and no `openssl` dependency.
+
 All of them use the shared client in `lib/waf-api.ts` (certificate code in `lib/certs.ts`) to talk to the GraphQL API of the Infinity Portal (`/app/waf/graphql`), and read their credentials from the `.env` file.
 
 > **Note about the API**: this code follows the current API shape verified against the portal. The old mutations `addSensitiveField`, `updateDomainCertificate` and `publishChanges` have been replaced by `createSaasCertificate`, `linkSaasCertificate` and `asyncPublishChanges` respectively. The public Postman collection in `CheckPointSW/infinitynext-mgmt-api-resources` may be out of date.
