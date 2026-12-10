@@ -1,11 +1,9 @@
-
 configuration:
   profile: "WAF SaaS Profile"
   region: "eu-west-1"
 
 assets:
-  - name: "shop.gdiaz"
-    domain: "https://shop.example.com , https://www.shop.example.com/"
+  - name: "shop-example"
+    domain: "https://shop.example.com, https://www.shop.example.com"
     owncertificate: false
-    upstream: "https://68.221.171.236"
-
+    upstream: "https://203.0.113.10"
