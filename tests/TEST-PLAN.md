@@ -60,6 +60,7 @@ Legend: ✅ favourable path · ❌ unfavourable path (the expected result is a c
 | C10 | Wrong PFX password / missing env var | ❌ rejected | pass |
 | C11 | Encrypted private key | ❌ rejected | pass |
 | C12 | `certCovers`: exact name, single-label wildcard (not deeper), case-insensitive | ✅/❌ | pass |
+| C13 | Display name = YAML `name` (PEM and PFX); empty name rejected | ✅/❌ | pass |
 
 ## 3. Offline: `tests/deploy_validation_test.ts`
 
@@ -70,7 +71,7 @@ Legend: ✅ favourable path · ❌ unfavourable path (the expected result is a c
 | V3 | `domain` as a comma string or a YAML list | ✅ | pass |
 | V4 | `buildPlan`: create / skip / drift warning / Host update / URL conflict with another asset | ✅/❌ | pass |
 
-**Offline total: 46/46 pass.**
+**Offline total: 48/48 pass.**
 
 ---
 
@@ -127,6 +128,10 @@ Legend: ✅ favourable path · ❌ unfavourable path (the expected result is a c
 | L-U6a | Same, with the pre-check bypassed, no pre-existing draft | backend error **and** the domain is unlinked in the draft → detected (draft 0→1), no publish, draft discarded, link intact | ✅ |
 | L-U6b | Same, with a pre-existing draft | detected (1→2), no publish, draft **not** discarded, warning | ✅ |
 | L-U7 | TLS with SNI against the WAF CNAME (`getDeployment`) of 3 domains | serves the uploaded wildcard certificate (Let's Encrypt chain) | ✅ |
+| L-U8 | Upload with `name: "x"` (PEM files with other names) | the portal shows the certificate as `x`, with no date; linked to the domain, which replaces the previous certificate (left unlinked) | ✅ |
+| L-U9 | Run the same upload + apply again | upload and apply `SKIPPED`, no API call, no publish | ✅ |
+| L-U10 | Force a second real `createSaasCertificate` with the same certificate and name | backend: *"This certificate is already assigned to … No new certificate was added."*; draft untouched | ✅ |
+| L-U11 | A **different** certificate under an existing name | backend: *"Custom object with name 'x' already exist"* → script explains that names must be unique and that renewals need a new name; exit 1 | ✅ |
 
 ## 8. Live: concurrency
 
@@ -145,3 +150,4 @@ Legend: ✅ favourable path · ❌ unfavourable path (the expected result is a c
 2. **"current session is publishing"**: some operations are rejected while a publish with the same API key is running. These rejections are now retried, mutations included.
 3. **`validateName`** only checks names among assets.
 4. **`listSaasCertificates`** must be given `region`: with the `domain` filter alone, wildcard certificates are not returned.
+5. **Certificate names are unique on the platform.** Since the YAML `name` became the name shown in the portal, renewing under the same name fails. This is documented, and the script's error message says to use a new name.
