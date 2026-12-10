@@ -59,20 +59,43 @@ Deploys assets to the configured AppSecSaaS profile. For each asset in the YAML:
 
 ### 2. `upload-certificate-checkpoint-wafsaas.ts`
 
-Uploads BYOC certificates and links them to existing asset domains. For each URL in the YAML:
+Manages BYOC certificates with two independent operations:
 
-1. Asks the backend for the RSA public key (`getPublicKey`, `sensitiveFieldName: "nexusCertificate"`).
-2. Encrypts the private key with a hybrid scheme **AES-CBC + RSA-OAEP** (the private key NEVER travels in clear).
-3. Creates the certificate as a first-class object with `createSaasCertificate` → receives a `certificateId`.
-4. Links the certificate to the domain with `linkSaasCertificate(domain, certificateId)`.
-5. **At the end**, runs `asyncPublishChanges` + `enforcePolicy` ONCE.
+```bash
+dotenvx run -- deno run -A upload-certificate-checkpoint-wafsaas.ts [upload|apply|all] [--no-enforce]
+```
+
+| Mode | What it does |
+|------|--------------|
+| `upload` | Creates the certificates in `certificates:` (`createSaasCertificate`). PEM or PFX. Does **not** link them to any asset. Several certificates in one run. |
+| `apply` | Links certificates to asset domains according to `apply:` (`linkSaasCertificate`). Works with certificates uploaded in this run, in a previous run or from the portal: the same call the portal makes for "use an existing certificate". |
+| `all` *(default)* | `upload` then `apply`. |
+
+Upload steps per certificate:
+
+1. Loads the material. PFX is converted to PEM with the `openssl` CLI (`-clcerts` leaf, `-cacerts` chain, `-nodes` key; retries with `-legacy` for old PFX files). The portal does the same conversion in the browser, so the API payload is identical for PEM and PFX.
+2. **Local validation** (with `openssl`), because the backend does not catch most problems:
+   - blocking: private key does not match the certificate, certificate expired or not yet valid, `domain` not covered by the SAN, encrypted key, wrong/missing PFX password, unreadable files;
+   - warnings: self-signed certificate (the backend accepts it), no intermediates, expires in < 30 days.
+   - normalisation: the leaf is the certificate matching the private key and the chain is rebuilt in leaf → intermediate order (a fullchain in the wrong order works, unrelated certs are dropped); CRLF → LF; the key is converted to PKCS#8 (accepts PKCS#1 `RSA PRIVATE KEY`, `EC PRIVATE KEY` with or without `EC PARAMETERS`). RSA and ECDSA certificates are supported; legacy (3DES/RC2) and password-less PFX files too.
+3. Skips the upload if a certificate with the same leaf is already on the platform (idempotent re-runs).
+4. Asks for the RSA public key (`getPublicKey`, `sensitiveFieldName: "nexusCertificate"`) and encrypts the private key with **AES-CBC + RSA-OAEP**.
+5. `createSaasCertificate` → `certificateId`. The `domain` field is mandatory but does not link the certificate. An upload alone already leaves pending changes in the session, so it needs publish + enforce too.
+
+Apply checks locally that the certificate covers the domain, skips domains already linked to that certificate (a re-run with no changes does no publish/enforce), and otherwise resolves each entry to a `certificateId` (explicit `certificate_id`, or the leaf of a `certificates:` entry looked up with `listSaasCertificates(domain)` + `getFile`) and calls `linkSaasCertificate(domain, certificateId)`. Linking a domain to a different certificate replaces the previous one (the old certificate stays on the platform, unlinked).
+
+**Long runs**: the login token lasts 30 minutes; the script renews it automatically 2 minutes before expiry and retries once on HTTP 401, so batches of hundreds of certificates do not break halfway.
+
+**Enforcement**: a single publish + enforce at the end of the run, only if something changed. Same sequence as the portal: `asyncPublishChanges` → poll the `PublishPolicy` task until `Succeeded` (and `publishData.isValid`) → `enforcePolicy` → poll the `EnforcePolicy` task. `--no-enforce` leaves the changes pending, so you can e.g. `upload` now, `apply` later and enforce once with `enforce-checkpoint-wafsaas.ts`.
 
 #### Key functions
 
-- `getEncryptionPublicKey(profileId, region)` — fetches the backend public key used for encryption.
+- `getEncryptionPublicKey(profileId, region)` — backend public key used for encryption.
 - `encryptPrivateKey(privateKey, publicKeyPem)` — hybrid AES + RSA encryption.
 - `createSaasCertificate(...)` — creates the certificate object (replaces the old `addSensitiveField`).
-- `linkSaasCertificate(domain, certificateId)` — links cert ↔ domain (replaces the old `updateDomainCertificate`).
+- `linkSaasCertificate(domain, certificateId)` — links cert ↔ domain (replaces the old `updateDomainCertificate`). Also used to reuse an existing certificate.
+- `listSaasCertificates(domain, region)` + `getFilePem(fileId)` — certificates usable for a domain (SAN/wildcard match) and their stored PEM.
+- `publishAndEnforce()` — publish → wait publish task → enforce → wait enforce task.
 
 ---
 
@@ -119,22 +142,29 @@ assets:
 
 ### 3. `certificates.yaml`
 
-Defines the certificates that `upload-certificate-...` will upload.
-
 ```yaml
 configuration:
   profile: "<profile_name>"
   region: "<region>"
 
-urls:
-  - url: "<https_url>"
-    domain: "<domain>"
-    cert_pem: "<path_to_fullchain_pem>"
-    cert_key: "<path_to_privkey_pem>"
+certificates:                       # used by `upload`
+  - name: "<local_id>"              # referenced from apply:
+    domain: "<existing_asset_domain>"   # required by the API, covered by the SAN; does not link
+    cert_pem: "<path_to_fullchain_pem>" # PEM: leaf + intermediates
+    cert_key: "<path_to_privkey_pem>"   # PEM: no passphrase
+  - name: "<local_id>"
+    domain: "<existing_asset_domain>"
+    cert_pfx: "<path_to_pfx>"           # or PFX
+    pfx_password_env: "<ENV_VAR>"       # env var holding the PFX password (e.g. in .env)
+
+apply:                              # used by `apply`
+  - domain: "<asset_domain>"
+    certificate: "<local_id>"       # name from certificates:
+  - domain: "<asset_domain>"
+    certificate_id: "<uuid>"        # or an explicit certificateId
 ```
 
-- `cert_pem` — PEM file with the full chain (leaf cert + intermediates).
-- `cert_key` — PEM private key, **without passphrase**.
+The legacy `urls:` format (`url`/`domain`/`cert_pem`/`cert_key`) is still accepted and converted to `certificates:` + `apply:`; entries sharing the same PEM files are uploaded once and linked to every domain.
 
 ---
 
@@ -144,9 +174,12 @@ urls:
    ```bash
    dotenvx run -- deno run -A deploy-assets-checkpoint-waf-saas.ts
    ```
-2. Upload certificates to the freshly created domains:
+2. Upload certificates and link them to the freshly created domains:
    ```bash
-   dotenvx run -- deno run -A upload-certificate-checkpoint-wafsaas.ts
+   dotenvx run -- deno run -A upload-certificate-checkpoint-wafsaas.ts            # upload + apply
+   # or separately, with a single enforce at the end:
+   dotenvx run -- deno run -A upload-certificate-checkpoint-wafsaas.ts upload --no-enforce
+   dotenvx run -- deno run -A upload-certificate-checkpoint-wafsaas.ts apply
    ```
 3. *(Only if the portal still shows pending changes — usually not needed)* Force a publish + enforce:
    ```bash

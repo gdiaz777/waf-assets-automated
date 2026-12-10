@@ -1,15 +1,48 @@
-
 configuration:
   profile: "test profile"
   region: "eu-west-1"
 
-urls:
-  - url: "https://test1.gdiazcheckpoint.net"
-    domain: "test1.gdiazcheckpoint.net"
-    cert_pem: "gdiazcheckpoint.net_fullchain.pem"
-    cert_key: "gdiazcheckpoint.net_privkey.pem"
-    
-  - url: "https://test2.gdiazcheckpoint.net"
-    domain: "test2.gdiazcheckpoint.net"
-    cert_pem: "gdiazcheckpoint.net_fullchain.pem"
-    cert_key: "gdiazcheckpoint.net_privkey.pem"
+# ---------------------------------------------------------------------------
+# certificates: what `upload` creates on the platform (createSaasCertificate).
+#   name    → local identifier, referenced from `apply:`.
+#   domain  → an EXISTING asset domain covered by the cert's SAN. The API
+#             requires it, but it does NOT link the cert (that is `apply`).
+#   PEM:    cert_pem (fullchain: leaf + intermediates) + cert_key (no passphrase)
+#   PFX:    cert_pfx + pfx_password_env (name of the env var with the password,
+#           e.g. defined in .env — keeps the password out of this file)
+# Validated locally before upload: key matches cert, not expired, SAN covers
+# `domain`. Re-running is idempotent: a cert whose leaf is already on the
+# platform is not uploaded again, a domain already linked is not re-linked.
+# ---------------------------------------------------------------------------
+certificates:
+  - name: "wildcard-andorra"
+    domain: "test1.andorra.gdiazcheckpoint.net"
+    cert_pem: "wildcard.andorra.gdiazcheckpoint.net_fullchain.pem"
+    cert_key: "wildcard.andorra.gdiazcheckpoint.net_privkey.pem"
+
+  # - name: "wildcard-andorra-pfx"
+  #   domain: "test3.andorra.gdiazcheckpoint.net"
+  #   cert_pfx: "wildcard.andorra.gdiazcheckpoint.net.pfx"
+  #   pfx_password_env: "PFX_PASSWORD_WILDCARD_ANDORRA"
+
+# ---------------------------------------------------------------------------
+# apply: which certificate goes on which asset domain (linkSaasCertificate).
+#   certificate    → `name` from `certificates:`. Uploaded in this run, in a
+#                    previous run, or from the portal: it is found on the
+#                    platform by comparing the leaf certificate.
+#   certificate_id → alternative: an explicit certificateId on the platform.
+# ---------------------------------------------------------------------------
+apply:
+  - domain: "test1.andorra.gdiazcheckpoint.net"
+    certificate: "wildcard-andorra"
+  - domain: "test2.andorra.gdiazcheckpoint.net"
+    certificate: "wildcard-andorra"
+  # - domain: "test5.andorra.gdiazcheckpoint.net"
+  #   certificate_id: "d8d12fc4-644d-0531-b068-9bad0a4fdf35"
+
+# Legacy format (still accepted, converted to certificates: + apply:):
+# urls:
+#   - url: "https://test1.gdiazcheckpoint.net"
+#     domain: "test1.gdiazcheckpoint.net"
+#     cert_pem: "gdiazcheckpoint.net_fullchain.pem"
+#     cert_key: "gdiazcheckpoint.net_privkey.pem"
