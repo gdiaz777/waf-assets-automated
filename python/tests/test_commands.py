@@ -5,7 +5,6 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 
 import httpx
-import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
@@ -165,6 +164,26 @@ def test_upload_name_taken_is_explained(api, make_client, tmp_path, capsys):
     assert "must be unique" in capsys.readouterr().err
 
 
+def test_upload_one_bad_entry_does_not_stop_the_batch(api, make_client, tmp_path):
+    state = base(api)
+    _self_signed(tmp_path)
+    rsa_k = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    api.on("listSaasCertificates", {"listSaasCertificates": []})
+    api.on("PublicKey", {"getPublicKey": rsa_k.public_key().public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo).decode()})
+
+    def create(_v):
+        state["draft"] += 1
+        return {"createSaasCertificate": {"certificateId": "c1"}}
+
+    api.on("createSaasCertificate", create)
+    f = tmp_path / "certificates.yaml"
+    f.write_text(CONF + "certificates:\n"
+                 f'  - {{name: "good", domain: "www.example.com", cert_pem: "{tmp_path}/c.pem", cert_key: "{tmp_path}/k.pem"}}\n'
+                 f'  - {{name: "bad", domain: "www.example.com", cert_pfx: "{tmp_path}/missing.pfx"}}\n')
+    assert upload.run(no_enforce=False, config_path=str(f), client=make_client()) == 1
+    assert api.ops().count("createSaasCertificate") == 1 and "enforcePolicy" in api.ops()
+
+
 def test_enforce_status(api, make_client):
     base(api, draft=3)
     assert enforce.run(force=False, status_only=True, client=make_client()) == 0
@@ -180,3 +199,4 @@ def test_cli_config_errors_exit_2(tmp_path, monkeypatch):
     assert main(["upload"]) == 2
     assert main(["enforce", "--status"]) == 2  # credentials missing
     assert main(["deploy", "--bogus"]) == 2
+    assert main(["--env-file", "nope.env", "enforce", "--status"]) == 2

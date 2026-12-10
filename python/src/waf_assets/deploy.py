@@ -63,40 +63,74 @@ class PlanAction:
 # ---------------------------------------------------------------------------
 
 _DEFAULT_PORTS = {"http": 80, "https": 443}
-_URL_HOST_RE = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*\.?$|^\[[0-9a-f:.]+\]$")
+# Host after IDNA: labels of letters, digits, "-" and "_" (the WHATWG parser
+# used by the Deno version accepts "_"). IPv6 literals are handled apart.
+_URL_HOST_RE = re.compile(r"^[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?(\.[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?)*\.?$")
+
+
+def _remove_dot_segments(path: str) -> str:
+    """Resolves "." and ".." path segments as the WHATWG URL parser does."""
+    out: list[str] = []
+    segs = path.split("/")[1:] if path.startswith("/") else path.split("/")
+    for i, seg in enumerate(segs):
+        last = i == len(segs) - 1
+        low = seg.lower()
+        if low in (".", "%2e"):
+            if last:
+                out.append("")
+        elif low in ("..", ".%2e", "%2e.", "%2e%2e"):
+            if out:
+                out.pop()
+            if last:
+                out.append("")
+        else:
+            out.append(seg)
+    return "/" + "/".join(out)
 
 
 def normalize_url(raw: str, what: str) -> str:
     """Normalises an asset/upstream URL like the WHATWG URL parser used by the
-    Deno version: http(s) only, lower-case host, default port dropped, no
-    credentials/query/fragment, no trailing "/"."""
+    Deno version: http(s) only, lower-case (punycode) host, default port
+    dropped, "." / ".." path segments resolved, no credentials / query /
+    fragment (an empty "?" or "#" is ignored), no trailing "/"."""
     s = raw.strip()
     invalid = ValueError(f'{what} "{raw}" is not a valid URL (expected https://host[:port][/path])')
-    if not re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", s):
+    m = re.match(r"^([A-Za-z][A-Za-z0-9+.-]*):[/\\]*", s)
+    if not m:
         raise invalid
+    scheme = m.group(1).lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(f'{what} "{raw}": scheme must be http or https')
+    # Special schemes: any number of slashes (or none) before the host.
+    rest = s[m.end():].replace("\\", "/")
     try:
-        u = urlsplit(s)
+        u = urlsplit(f"{scheme}://{rest}")
         port = u.port
     except ValueError:
         raise invalid from None
-    scheme = u.scheme.lower()
-    if scheme not in ("http", "https"):
-        raise ValueError(f'{what} "{raw}": scheme must be http or https')
-    if not s[len(u.scheme) + 1:].startswith("//") or not u.hostname:
+    if not u.netloc or not u.hostname:
         raise ValueError(f'{what} "{raw}": missing host')
     if u.username is not None or u.password is not None:
         raise ValueError(f'{what} "{raw}": credentials in the URL are not allowed')
-    if u.query or u.fragment or "?" in s or "#" in s:
+    if u.query or u.fragment:
         raise ValueError(f'{what} "{raw}": query string / fragment not allowed')
     host = u.hostname.lower()
-    if not _URL_HOST_RE.match(host if ":" not in host else f"[{host}]"):
-        raise invalid
-    if ":" in host:
+    if ":" in host:  # IPv6 literal
+        if not re.match(r"^[0-9a-f:.]+$", host):
+            raise invalid
         host = f"[{host}]"
+    else:
+        if not host.isascii():
+            try:
+                host = host.encode("idna").decode("ascii").lower()
+            except UnicodeError:
+                raise invalid from None
+        if not _URL_HOST_RE.match(host):
+            raise invalid
     if port is not None and port != _DEFAULT_PORTS[scheme]:
         host = f"{host}:{port}"
-    path = u.path.replace("\\", "/")
-    path = "" if path in ("", "/") else path.rstrip("/")
+    path = _remove_dot_segments(u.path) if u.path else "/"
+    path = "" if path == "/" else path.rstrip("/")
     return f"{scheme}://{host}{path}"
 
 
@@ -386,7 +420,7 @@ def run(*, dry_run: bool, no_enforce: bool, config_path: str = "assets.yaml", cl
             log.warn(f"    {p.asset.name}: {n}")
     failures = list(validation_errors)
     failures += [f"{p.asset.name}: {p.reason}" for p in plan if p.kind == "conflict"]
-    count = lambda k: sum(1 for p in plan if p.kind == k)  # noqa: E731
+    count = lambda k: sum(1 for p in plan if p.kind == k)
     if dry_run:
         log.info(f"Dry run: {count('create')} to create, {count('host-update')} Host updates, {len(failures)} problem(s). Nothing changed.")
         return 1 if failures else 0

@@ -314,3 +314,23 @@ def test_load_env_file_does_not_override(tmp_path, monkeypatch):
     api_mod.load_env_file(str(f))
     import os
     assert os.environ["A_TEST"] == "one" and os.environ["B_TEST"] == "shell"
+
+
+def test_load_env_file_syntax_and_errors(tmp_path, monkeypatch):
+    import os
+    f = tmp_path / ".env"
+    f.write_text("C_TEST=abc # comment\nD_TEST='x # not a comment'\nE_TEST=\"q\" # c\n")
+    for k in ("C_TEST", "D_TEST", "E_TEST"):
+        monkeypatch.delenv(k, raising=False)
+    api_mod.load_env_file(str(f))
+    assert (os.environ["C_TEST"], os.environ["D_TEST"], os.environ["E_TEST"]) == ("abc", "x # not a comment", "q")
+    with pytest.raises(ConfigError, match="not found"):
+        api_mod.load_env_file(str(tmp_path / "missing"), required=True)
+    api_mod.load_env_file(str(tmp_path / "missing"))  # default .env is optional
+    g = tmp_path / "enc.env"
+    g.write_text('F_TEST="encrypted:BDabc"\n')
+    monkeypatch.delenv("F_TEST", raising=False)
+    with pytest.raises(ConfigError, match="dotenvx run"):
+        api_mod.load_env_file(str(g))
+    monkeypatch.setenv("F_TEST", "decrypted")  # already decrypted by dotenvx run
+    api_mod.load_env_file(str(g))

@@ -2,12 +2,12 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
+import pytest
+
+from waf_assets.api import ConfigError
 from waf_assets.apply import asset_hostnames, describe
 from waf_assets.certs import PlatformCert, plan_apply
 from waf_assets.upload import validate_certificates_config
-
-import pytest
-from waf_assets.api import ConfigError
 
 NOW = datetime(2026, 12, 10, tzinfo=timezone.utc)
 FUTURE = "2027-06-01T00:00:00.000"
@@ -25,7 +25,9 @@ EXPIRED = cert("id-exp", "expired", ["*.example.com"], exp="2026-01-01T00:00:00"
 PENDING = cert("id-pend", "pending", ["*.example.com"], status="PENDING")
 DUP1 = cert("id-d1", "dup", ["*.example.com"])
 DUP2 = cert("id-d2", "dup", ["*.example.com"])
-PLATFORM = [OLD, NEW, PORTAL, CPM, EXPIRED, PENDING, DUP1, DUP2]
+ODD = cert("id-odd", "odd-date", ["*.example.com"], exp="next tuesday")
+EXP_FRAC = cert("id-ef", "expired-frac", ["*.example.com"], exp="2026-11-01T10:00:00.12345Z")
+PLATFORM = [OLD, NEW, PORTAL, CPM, EXPIRED, PENDING, DUP1, DUP2, ODD, EXP_FRAC]
 DOMAINS = {"www.example.com", "api.example.com", "shop.example.com", "a.example.com"}
 
 
@@ -69,6 +71,8 @@ def test_portal_uploaded_name_works():
     ({"domain": "api.example.com", "certificate": "web-2026"}, "does not cover"),
     ({"domain": "a.example.com", "certificate": "expired"}, "expired on 2026-01-01"),
     ({"domain": "a.example.com", "certificate": "pending"}, "not ISSUED"),
+    ({"domain": "a.example.com", "certificate": "odd-date"}, "cannot read its expiry date"),
+    ({"domain": "a.example.com", "certificate": "expired-frac"}, "expired on 2026-11-01"),
 ])
 def test_unfavourable_cases_are_errors(e, msg):
     [a] = plan([e])
@@ -84,6 +88,12 @@ def test_same_domain_twice():
 def test_without_asset_list_domain_check_skipped():
     [a] = plan([{"domain": "nope.example.com", "certificate": "web-2027"}], domains=None)
     assert a.kind == "link"
+
+
+def test_replaced_cert_without_name_shows_id():
+    platform = [NEW, cert("id-cpm-www", None, ["www.example.com"], ["www.example.com"], type_="CPManaged")]
+    [a] = plan_apply([{"domain": "www.example.com", "certificate": "web-2027"}], platform, None, NOW)
+    assert 'replaces "id-cpm-www"' in describe(a)
 
 
 def test_apply_not_a_list():

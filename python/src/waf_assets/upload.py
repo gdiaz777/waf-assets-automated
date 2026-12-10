@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from .api import ConfigError, Logger, WafApiError, WafClient, credentials_from_env, finish_run, load_yaml_file, read_profile_config, run_log_path
+from .api import ConfigError, Logger, WafClient, credentials_from_env, finish_run, load_yaml_file, read_profile_config, run_log_path
 from .certs import (
     LoadedCert,
     cert_covers,
@@ -82,7 +82,7 @@ def run(*, no_enforce: bool, config_path: str = "certificates.yaml", client: Waf
             if not domain:
                 raise ValueError("`domain` is required (an existing asset domain covered by the certificate)")
             cert: LoadedCert = load_certificate(entry)
-        except ValueError as e:
+        except Exception as e:
             fail(name, str(e))
             continue
         for w in cert.warnings:
@@ -103,7 +103,7 @@ def run(*, no_enforce: bool, config_path: str = "certificates.yaml", client: Waf
             )
             changed = True
             log.info(f"UPLOAD OK {name} → {cert_id} (expires {cert.info.not_after.date().isoformat()}; SAN {', '.join(cert.info.names)})")
-        except (WafApiError, ValueError) as e:
+        except Exception as e:
             fail(name, explain_create_error(name, str(e)))
 
     # 4. A single publish + enforce at the end.

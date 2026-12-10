@@ -196,6 +196,20 @@ def test_encrypt_private_key_roundtrip():
     assert (unpad.update(dec.update(ct) + dec.finalize()) + unpad.finalize()).decode() == secret
 
 
+def test_encrypt_accepts_bare_base64_public_key():
+    rsa_k = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    der = rsa_k.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+    data, wrapped = encrypt_private_key("k", base64.b64encode(der).decode())
+    assert len(rsa_k.decrypt(base64.b64decode(wrapped), asym_padding.OAEP(mgf=asym_padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None))) == 32
+
+
+def test_unreadable_pfx_file_is_a_value_error(tmp_path):
+    with pytest.raises(ValueError, match="cannot read"):
+        load_certificate({"name": "n", "cert_pfx": str(tmp_path / "missing.pfx")})
+    with pytest.raises(ValueError, match="cannot open the PFX"):
+        load_certificate({"name": "n", "cert_pfx": write(tmp_path, "junk.pfx", b"junk")})
+
+
 def test_explain_create_error():
     assert "must be unique" in explain_create_error("c", "Custom object with name 'c' already exist")
     assert "already on the platform" in explain_create_error("c", "This certificate is already assigned to x")

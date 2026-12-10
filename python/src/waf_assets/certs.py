@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from cryptography import x509
+from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives import hashes, padding, serialization
 from cryptography.hazmat.primitives.asymmetric import padding as asym_padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
@@ -73,7 +74,7 @@ class PlatformCert:
     file_id: str | None = None
 
     @staticmethod
-    def from_api(c: dict) -> "PlatformCert":
+    def from_api(c: dict) -> PlatformCert:
         return PlatformCert(
             certificate_id=c["certificateId"],
             certificate_type=c.get("certificateType") or "",
@@ -214,7 +215,7 @@ def _load_pem_key(key_text: str, source: str) -> Any:
         raise ValueError(f"{source}: the private key must not have a passphrase")
     try:
         return serialization.load_pem_private_key(m.group(0).encode(), password=None)
-    except (ValueError, TypeError) as e:
+    except (ValueError, TypeError, UnsupportedAlgorithm) as e:
         raise ValueError(f"{source}: unreadable private key: {e}") from None
 
 
@@ -231,14 +232,17 @@ def _load_pem_certs(text: str, source: str) -> list[x509.Certificate]:
 def read_pfx(path: str, password: str) -> tuple[list[x509.Certificate], Any]:
     """Leaf + CA chain + key from a PFX/P12. Modern (AES) and legacy
     (3DES/RC2) files are both supported by the cryptography library."""
-    data = Path(path).read_bytes()
+    try:
+        data = Path(path).read_bytes()
+    except OSError as e:
+        raise ValueError(f"cannot read {path}: {e.strerror or e}") from None
     last_err: Exception | None = None
     # An empty password can be encoded either way depending on the tool.
     for pw in ([password.encode()] if password else [None, b""]):
         try:
             key, cert, extra = pkcs12.load_key_and_certificates(data, pw)
             break
-        except ValueError as e:
+        except (ValueError, TypeError, UnsupportedAlgorithm) as e:
             last_err = e
     else:
         raise ValueError(f"{path}: cannot open the PFX (wrong password or unsupported format): {last_err}")
@@ -313,12 +317,15 @@ def encrypt_private_key(private_key_pem: str, public_key_pem: str) -> tuple[str,
     padded = padder.update(private_key_pem.encode()) + padder.finalize()
     enc = Cipher(algorithms.AES(aes_key), modes.CBC(iv)).encryptor()
     ciphertext = enc.update(padded) + enc.finalize()
-    pub = serialization.load_pem_public_key(public_key_pem.encode())
+    # The backend's key may come with or without PEM armour: decode the base64
+    # body either way (as the Deno version does).
+    der = base64.b64decode(re.sub(r"-----(BEGIN|END) PUBLIC KEY-----|\s+", "", public_key_pem))
+    pub = serialization.load_der_public_key(der)
     wrapped = pub.encrypt(  # type: ignore[union-attr]
         aes_key,
         asym_padding.OAEP(mgf=asym_padding.MGF1(algorithm=hashes.SHA256()), algorithm=hashes.SHA256(), label=None),
     )
-    b64 = lambda b: base64.b64encode(b).decode()  # noqa: E731
+    b64 = lambda b: base64.b64encode(b).decode()
     return b64(iv) + b64(ciphertext), b64(wrapped)
 
 
@@ -438,12 +445,25 @@ def _cert_label(c: PlatformCert) -> str:
     return f'"{c.name}" ({c.certificate_id})' if c.name else f"(no name) {c.certificate_id}"
 
 
+_ISO_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}(?::\d{2})?)(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2})?$")
+
+
 def _parse_expiry(s: str) -> datetime | None:
+    """ISO-8601 date as the API returns it (with or without fraction / zone;
+    no zone = UTC). Normalised by hand: Python 3.10's fromisoformat only takes
+    3- or 6-digit fractions."""
+    m = _ISO_RE.match(s.strip())
+    if not m:
+        return None
+    date, time_, frac, tz = m.groups()
+    if len(time_) == 5:
+        time_ += ":00"
+    frac = (frac or "0")[:6].ljust(6, "0")
+    tz = "+00:00" if tz in (None, "Z") else (tz if ":" in tz else f"{tz[:3]}:{tz[3:]}")
     try:
-        d = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        return datetime.fromisoformat(f"{date}T{time_}.{frac}{tz}")
     except ValueError:
         return None
-    return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
 
 
 def _present(v: Any) -> bool:
@@ -519,7 +539,11 @@ def plan_apply(raw: Any, platform: list[PlatformCert], asset_domains: set[str] |
             out.append(err(f"{_cert_label(cert)} does not cover {domain} (SAN: {', '.join(cert.san) or 'none'})"))
             continue
         # The status stays ISSUED after expiry: check the date.
-        expiries = [d for d in (_parse_expiry(r.get("expirationDate") or "") for r in cert.regions if r.get("expirationDate")) if d]
+        raw_dates = [r["expirationDate"] for r in cert.regions if r.get("expirationDate")]
+        expiries = [_parse_expiry(d) for d in raw_dates]
+        if None in expiries:
+            out.append(err(f"{_cert_label(cert)}: cannot read its expiry date ({', '.join(raw_dates)})"))
+            continue
         if expiries and min(expiries) <= now:
             out.append(err(f"{_cert_label(cert)} expired on {min(expiries).date().isoformat()}"))
             continue

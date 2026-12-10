@@ -24,7 +24,7 @@ from .certs import ApplyAction, link_saas_certificate, list_all_certificates, pl
 def describe(a: ApplyAction) -> str:
     if a.kind == "link":
         assert a.cert
-        old = f' (replaces "{", ".join(str(c.name) for c in a.replaces)}")' if a.replaces else ""
+        old = f' (replaces "{", ".join(c.name or c.certificate_id for c in a.replaces)}")' if a.replaces else ""
         return f'LINK   {a.domain} ← "{a.cert.name}" ({a.cert.certificate_id}){old}'
     if a.kind == "skip":
         assert a.cert

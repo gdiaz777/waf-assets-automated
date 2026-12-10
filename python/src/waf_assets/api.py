@@ -26,10 +26,11 @@ import os
 import re
 import sys
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, TypeVar
+from typing import Any, TypeVar
 
 import httpx
 import yaml
@@ -124,22 +125,34 @@ def read_profile_config(config: dict, path: str) -> tuple[str, str | None]:
     return c["profile"].strip(), region.strip() if region else None
 
 
-def load_env_file(path: str) -> None:
+def load_env_file(path: str, *, required: bool = False) -> None:
     """Loads KEY=VALUE lines into the environment without overriding variables
-    that are already set (so values exported in the shell win)."""
+    that are already set (so values exported in the shell, e.g. by
+    ``dotenvx run --``, win). Plain .env syntax: comments, ``export``, single
+    or double quotes, `` # comment`` after an unquoted value. Values encrypted
+    by dotenvx are refused with a hint instead of being used as secrets."""
     p = Path(path)
     if not p.is_file():
+        if required:
+            raise ConfigError(f"env file {path} not found")
         return
-    for line in p.read_text(encoding="utf-8").splitlines():
+    try:
+        text = p.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as e:
+        raise ConfigError(f"cannot read env file {path}: {e}") from None
+    for line in text.splitlines():
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
-        if line.startswith("export "):
-            line = line[len("export "):]
+        line = line.removeprefix("export ")
         key, value = line.split("=", 1)
         key, value = key.strip(), value.strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
-            value = value[1:-1]
+        if value[:1] in ("'", '"') and value[0] in value[1:]:
+            value = value[1:value.index(value[0], 1)]
+        else:
+            value = re.sub(r"\s+#.*$", "", value)
+        if value.startswith("encrypted:") and not os.environ.get(key):
+            raise ConfigError(f"{path}: {key} is encrypted by dotenvx — run the command under `dotenvx run -- waf-assets ...`")
         os.environ.setdefault(key, value)
 
 
@@ -418,7 +431,9 @@ class WafClient:
 
     def guarded_mutation(self, what: str, fn: Callable[[], T]) -> T:
         """Runs a mutation (fn signals failure by raising or returning False;
-        any other return value, None included, is success).
+        any other return value, None included, is success — unlike the Deno
+        version, where null also means failure: Python cannot tell a "void"
+        function from one returning None, so failures must raise).
         On failure, checks whether the backend left a change in the draft anyway
         and, if so (or if that cannot be checked), sets ``dirty``.
 
@@ -436,7 +451,7 @@ class WafClient:
             result = fn()
             if result is not False:
                 return result
-        except Exception as e:  # noqa: BLE001 - re-raised below
+        except Exception as e:
             error = e
         try:
             after: int | None = self.draft_count()

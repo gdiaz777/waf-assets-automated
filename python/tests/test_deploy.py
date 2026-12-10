@@ -114,3 +114,20 @@ def test_wizard_payload():
                                  "isWildcard": False, "managedByNginx": False, "profileManagedBy": None}
     assert [p["practiceType"] for p in v["practiceInput"]] == ["WebApplication", "APIProtection"]
     assert v["assetInput"]["sourceIdentifiers"] == [{"sourceIdentifier": "XForwardedFor", "values": []}]
+
+
+# Same inputs and outputs as the Deno normalizeUrl (WHATWG URL parser).
+@pytest.mark.parametrize("raw,out", [
+    ("https://my_app.example.com", "https://my_app.example.com"),
+    ("https://bücher.example", "https://xn--bcher-kva.example"),
+    ("https://example.com/a/../b", "https://example.com/b"),
+    ("https://example.com/a/./b/.", "https://example.com/a/b"),
+    ("https://example.com/a/..", "https://example.com"),
+    ("https://example.com/?", "https://example.com"),
+    ("https://example.com/#", "https://example.com"),
+    ("https://[::1]:8080/x", "https://[::1]:8080/x"),
+    ("https:example.com", "https://example.com"),
+    ("http:/example.com", "http://example.com"),
+])
+def test_normalize_url_whatwg_parity(raw, out):
+    assert normalize_url(raw, "domain") == out
