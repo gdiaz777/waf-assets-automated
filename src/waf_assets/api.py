@@ -431,9 +431,9 @@ class WafClient:
 
     def guarded_mutation(self, what: str, fn: Callable[[], T]) -> T:
         """Runs a mutation (fn signals failure by raising or returning False;
-        any other return value, None included, is success — unlike the Deno
-        version, where null also means failure: Python cannot tell a "void"
-        function from one returning None, so failures must raise).
+        any other return value, None included, is success: a function that
+        returns nothing cannot be told apart from one returning None, so
+        failures must raise).
         On failure, checks whether the backend left a change in the draft anyway
         and, if so (or if that cannot be checked), sets ``dirty``.
 

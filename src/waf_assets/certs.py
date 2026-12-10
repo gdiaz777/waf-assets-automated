@@ -305,7 +305,7 @@ def get_encryption_public_key(client: WafClient, profile_id: str, region: str) -
 
 def encrypt_private_key(private_key_pem: str, public_key_pem: str) -> tuple[str, str]:
     """Hybrid AES-CBC + RSA-OAEP encryption, byte-compatible with the portal
-    (WebCrypto):
+    (WebCrypto in the browser):
       1. Random AES-256 key + 16-byte IV.
       2. AES-CBC with PKCS#7 padding over the private key PEM.
       3. RSA-OAEP (SHA-256, MGF1-SHA-256) over the AES key.
@@ -318,7 +318,7 @@ def encrypt_private_key(private_key_pem: str, public_key_pem: str) -> tuple[str,
     enc = Cipher(algorithms.AES(aes_key), modes.CBC(iv)).encryptor()
     ciphertext = enc.update(padded) + enc.finalize()
     # The backend's key may come with or without PEM armour: decode the base64
-    # body either way (as the Deno version does).
+    # body either way.
     der = base64.b64decode(re.sub(r"-----(BEGIN|END) PUBLIC KEY-----|\s+", "", public_key_pem))
     pub = serialization.load_der_public_key(der)
     wrapped = pub.encrypt(  # type: ignore[union-attr]

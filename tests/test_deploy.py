@@ -116,7 +116,7 @@ def test_wizard_payload():
     assert v["assetInput"]["sourceIdentifiers"] == [{"sourceIdentifier": "XForwardedFor", "values": []}]
 
 
-# Same inputs and outputs as the Deno normalizeUrl (WHATWG URL parser).
+# Same outputs as the WHATWG URL parser (checked against Deno's `new URL`).
 @pytest.mark.parametrize("raw,out", [
     ("https://my_app.example.com", "https://my_app.example.com"),
     ("https://bücher.example", "https://xn--bcher-kva.example"),

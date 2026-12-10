@@ -1,48 +1,61 @@
 # Repo based on 
 https://github.com/mkol5222/waf-assets-automated/tree/main
 
-# WAF SaaS Deployment and Certificate Upload Scripts
+# WAF SaaS assets and certificates automation
 
-This repository contains four Deno/TypeScript scripts to automate the management of assets (web applications) and certificates in **Check Point CloudGuard WAF SaaS / Infinity Next**:
+`waf-assets` is a Python command line tool that automates the management of assets (web applications) and certificates in **Check Point CloudGuard WAF SaaS / Infinity Next**. It has four subcommands:
 
-- `deploy-assets-checkpoint-waf-saas.ts` — creates assets from `assets.yaml`.
-- `upload-certificates-checkpoint-wafsaas.ts` — uploads BYOC (Bring Your Own Cert) certificates from `certificates.yaml`.
-- `apply-certificates-checkpoint-wafsaas.ts` — links certificates already on the platform to asset domains, from `apply.yaml`. Certificates are referenced by their name in the portal; no certificate files or keys needed.
-- `enforce-checkpoint-wafsaas.ts` — standalone publish + enforce helper, useful to apply pending changes left from a previous run (e.g. when the portal shows *"Certificate issued. Enforce policy to proceed."*).
+- `waf-assets deploy` — creates assets from `assets.yaml`.
+- `waf-assets upload` — uploads BYOC (Bring Your Own Cert) certificates from `certificates.yaml`.
+- `waf-assets apply` — links certificates already on the platform to asset domains, from `apply.yaml`. Certificates are referenced by their name in the portal; no certificate files or keys needed.
+- `waf-assets enforce` — standalone publish + enforce helper, useful to apply pending changes left from a previous run (e.g. when the portal shows *"Certificate issued. Enforce policy to proceed."*).
 
-> **Python version**: the same tool is also available as a Python command (`waf-assets deploy|upload|apply|enforce`) in [`python/`](python/README.md), with the same YAML files and behaviour and no `openssl` dependency.
-
-All of them use the shared client in `lib/waf-api.ts` (certificate code in `lib/certs.ts`) to talk to the GraphQL API of the Infinity Portal (`/app/waf/graphql`), and read their credentials from the `.env` file.
+All of them use the shared client in `src/waf_assets/api.py` (certificate code in `src/waf_assets/certs.py`) to talk to the GraphQL API of the Infinity Portal (`/app/waf/graphql`), and read their credentials from the `.env` file.
 
 > **Note about the API**: this code follows the current API shape verified against the portal. The old mutations `addSensitiveField`, `updateDomainCertificate` and `publishChanges` have been replaced by `createSaasCertificate`, `linkSaasCertificate` and `asyncPublishChanges` respectively. The public Postman collection in `CheckPointSW/infinitynext-mgmt-api-resources` may be out of date.
 
 ---
 
-## Dependencies
+## Installation
+
+Requires **Python 3.10 or later**. Dependencies: `httpx`, `PyYAML` and `cryptography`, pinned in `uv.lock`. No `openssl` binary or other external tool is needed.
+
+With [uv](https://docs.astral.sh/uv/) (recommended):
 
 ```bash
-# Install Deno - https://docs.deno.com/runtime/getting_started/installation/
-curl -fsSL https://deno.land/install.sh | sh
+# Install uv - https://docs.astral.sh/uv/getting-started/installation/
+curl -LsSf https://astral.sh/uv/install.sh | sh
 
-# Install dotenvx - https://dotenvx.com/
-curl -fsS https://dotenvx.sh | sudo sh
+# Option A: install the `waf-assets` command
+uv tool install .
 
-# Reopen the terminal so the new PATH is picked up
-exit
-
-# Verify versions
-deno --version
-dotenvx --version
+# Option B: run it from the repository without installing
+uv run waf-assets --help
 ```
+
+With pip:
+
+```bash
+python3 -m venv .venv
+. .venv/bin/activate
+pip install .
+waf-assets --help
+```
+
+Run the commands from the folder that holds the YAML files and the `.env`.
+
+Options shared by every command:
+- `--env-file PATH` — credentials file (default `.env`). Variables already exported in the shell take precedence, so `dotenvx run -- waf-assets …` also works, including with encrypted `.env` files.
+- `-f/--file PATH` (`deploy`, `upload`, `apply`) — use another YAML file instead of the default one.
 
 ---
 
-## Scripts overview
+## Commands
 
-### 1. `deploy-assets-checkpoint-waf-saas.ts`
+### 1. `waf-assets deploy`
 
 ```bash
-dotenvx run -- deno run -A deploy-assets-checkpoint-waf-saas.ts [--dry-run] [--no-enforce]
+waf-assets deploy [--dry-run] [--no-enforce]
 ```
 
 1. **Local validation** of `assets.yaml` before any API call. An invalid entry is reported and skipped; the rest of the batch goes on. The checks:
@@ -66,36 +79,36 @@ dotenvx run -- deno run -A deploy-assets-checkpoint-waf-saas.ts [--dry-run] [--n
    - the optional Host header for new assets, and the update for existing ones.
 
    A failure on one asset does not stop the batch.
-5. **A single publish + enforce at the end** (`--no-enforce` leaves the changes pending for `enforce-checkpoint-wafsaas.ts`).
+5. **A single publish + enforce at the end** (`--no-enforce` leaves the changes pending for `waf-assets enforce`).
 
-The real region of the profile is always used. If `configuration.region` differs, the script warns and ignores it.
+The real region of the profile is always used. If `configuration.region` differs, the tool warns and ignores it.
 
-If the tenant already had unpublished changes before the run (for example, someone working in the portal), the script warns that they will be published too, and never discards them.
+If the tenant already had unpublished changes before the run (for example, someone working in the portal), the tool warns that they will be published too, and never discards them.
 
 #### Key functions
 
-- `validateAssets(raw)` / `normalizeUrl(url)`: local validation.
-- `buildPlan(desired, existing)`: the plan described above (pure, unit-tested).
-- `newAssetByWizard(...)`: same payload as the portal wizard:
+- `validate_assets(raw)` / `normalize_url(url)`: local validation.
+- `build_plan(desired, existing)`: the plan described above (pure, unit-tested).
+- `new_asset_by_wizard(...)`: same payload as the portal wizard:
   - `saasCertificateType: "BYOC"` or `"CPManaged"`;
   - `stage: "Staging"`;
   - source identification via `XForwardedFor`;
   - WebApplication practice in Learn mode;
   - API protection disabled.
-- `setHostHeader(...)`: adds or updates the `isSetHeader` + `setHeader=Host:<value>` proxy settings.
+- `set_host_header(...)`: adds or updates the `isSetHeader` + `setHeader=Host:<value>` proxy settings.
 
-### 2. `upload-certificates-checkpoint-wafsaas.ts`
+### 2. `waf-assets upload`
 
 ```bash
-dotenvx run -- deno run -A upload-certificates-checkpoint-wafsaas.ts [--no-enforce]
+waf-assets upload [--no-enforce]
 ```
 
-Uploads every certificate in `certificates.yaml` (PEM or PFX). It does **not** link them to any asset: that is `apply-certificates-…`. Each certificate is created under its YAML `name`, which is the name shown in the portal (see *Certificate names* below).
+Uploads every certificate in `certificates.yaml` (PEM or PFX). It does **not** link them to any asset: that is `waf-assets apply`. Each certificate is created under its YAML `name`, which is the name shown in the portal (see *Certificate names* below).
 
 Steps per certificate:
 
-1. Loads the material. PFX is converted to PEM with the `openssl` CLI (`-clcerts` leaf, `-cacerts` chain, `-nodes` key; retries with `-legacy` for old PFX files). The portal does the same conversion in the browser, so the API payload is identical for PEM and PFX.
-2. **Local validation** (with `openssl`), because the backend does not catch most problems:
+1. Loads the material. PFX is converted to PEM with the `cryptography` library (leaf, chain and key; modern and legacy 3DES/RC2 PFX files). The portal does the same conversion in the browser, so the API payload is identical for PEM and PFX.
+2. **Local validation**, because the backend does not catch most problems:
    - **Blocking:**
      - the private key does not match the certificate;
      - the certificate is expired or not yet valid;
@@ -115,12 +128,12 @@ Steps per certificate:
 4. Asks for the RSA public key (`getPublicKey`, `sensitiveFieldName: "nexusCertificate"`) and encrypts the private key with **AES-CBC + RSA-OAEP**.
 5. `createSaasCertificate` → `certificateId`. The `domain` field is mandatory but does not link the certificate.
 
-An upload alone already leaves pending changes, so it publishes + enforces at the end. With `--no-enforce` it leaves them pending; the next `apply-certificates-…` run publishes them together with the links (one publish for both).
+An upload alone already leaves pending changes, so it publishes + enforces at the end. With `--no-enforce` it leaves them pending; the next `waf-assets apply` run publishes them together with the links (one publish for both).
 
-### 3. `apply-certificates-checkpoint-wafsaas.ts`
+### 3. `waf-assets apply`
 
 ```bash
-dotenvx run -- deno run -A apply-certificates-checkpoint-wafsaas.ts [--dry-run] [--no-enforce]
+waf-assets apply [--dry-run] [--no-enforce]
 ```
 
 Links certificates that are **already on the platform** to asset domains, from `apply.yaml`. Each entry gives the domain and the certificate, either:
@@ -156,28 +169,28 @@ The plan checks each entry against the platform before anything is sent:
 3. `enforcePolicy`;
 4. poll the `EnforcePolicy` task.
 
-`--no-enforce` leaves the changes pending for `enforce-checkpoint-wafsaas.ts`.
+`--no-enforce` leaves the changes pending for `waf-assets enforce`.
 
 ### Certificate names
 
 - The `name` in `certificates.yaml` is the name the certificate gets in the portal (*Select Certificate* list), and the name `apply.yaml` uses to refer to it. Choose any name you like.
-- Names are **unique on the platform**. Uploading a *different* certificate under a name that already exists is rejected by the backend (*"Custom object with name '…' already exist"*), and the script explains why.
+- Names are **unique on the platform**. Uploading a *different* certificate under a name that already exists is rejected by the backend (*"Custom object with name '…' already exist"*), and `waf-assets upload` explains why.
 - Names are case-sensitive in `apply.yaml`. A wrong case gets a *did you mean …?* hint.
-- Uploading the *same* certificate again is harmless: the script detects it and skips it.
+- Uploading the *same* certificate again is harmless: the tool detects it and skips it.
 
 ### Renewing a certificate
 
 A renewed certificate is a new certificate, so it needs a **new name**:
 
-1. Add it to `certificates.yaml` with a new name (for example `shop-2027` after `shop-2026`) and run `upload-certificates-… --no-enforce`.
-2. In `apply.yaml`, change `certificate:` to the new name. Run `apply-certificates-… --dry-run`: the plan shows `LINK … (replaces "shop-2026")`.
-3. Run `apply-certificates-…`. One publish + enforce covers both the upload and the links.
+1. Add it to `certificates.yaml` with a new name (for example `shop-2027` after `shop-2026`) and run `waf-assets upload --no-enforce`.
+2. In `apply.yaml`, change `certificate:` to the new name. Run `waf-assets apply --dry-run`: the plan shows `LINK … (replaces "shop-2026")`.
+3. Run `waf-assets apply`. One publish + enforce covers both the upload and the links.
 4. The old certificate stays on the platform, unlinked. Delete it in the portal when you no longer need it.
 
-### 3. `enforce-checkpoint-wafsaas.ts`
+### 4. `waf-assets enforce`
 
 ```bash
-dotenvx run -- deno run -A enforce-checkpoint-wafsaas.ts [--status] [--force]
+waf-assets enforce [--status] [--force]
 ```
 
 - *(no flag)*: publishes only if there are draft changes, and enforces only if something is pending:
@@ -187,7 +200,7 @@ dotenvx run -- deno run -A enforce-checkpoint-wafsaas.ts [--status] [--force]
 - `--status`: shows the draft count and the published-not-enforced count, and changes nothing.
 - `--force`: enforces even if nothing is reported as pending. Useful when the portal shows *"Certificate issued. Enforce policy to proceed."*.
 
-### Shared client: `lib/waf-api.ts`
+### Shared client: `src/waf_assets/api.py`
 
 | Behaviour | Detail |
 |-----------|--------|
@@ -198,19 +211,19 @@ dotenvx run -- deno run -A enforce-checkpoint-wafsaas.ts [--status] [--force]
 | Mutations | **Never** retried, because a retry could duplicate the change. |
 | Publish in progress | While a publish is running with the same API key, some operations (for example `listSaasCertificates`) are rejected with *"current session is publishing"*. Every operation waits and retries (5 s × 12), mutations included, because the backend rejected the call before processing it. |
 | Task polling | Never takes an error for "finished". |
-| `publishAndEnforce` | Follows the portal order: `asyncPublishChanges` → wait for the `PublishPolicy` task (`Succeeded` and `isValid`) → `enforcePolicy` → wait for the `EnforcePolicy` task. |
-| Failed-mutation check (`guardedMutation`) | After a failed mutation, compares the number of draft changes before and after. If it grew, or cannot be checked, the run is marked *dirty*. |
+| `publish_and_enforce` | Follows the portal order: `asyncPublishChanges` → wait for the `PublishPolicy` task (`Succeeded` and `isValid`) → `enforcePolicy` → wait for the `EnforcePolicy` task. |
+| Failed-mutation check (`guarded_mutation`) | After a failed mutation, compares the number of draft changes before and after. If it grew, or cannot be checked, the run is marked *dirty*. |
 
 ### Failures that leave residue
 
 The backend can return an error and **still** leave a change in the draft. One case was observed: `linkSaasCertificate` with an unknown id.
 
-In that situation `deploy`, `upload-certificates` and `apply-certificates`:
+In that situation `deploy`, `upload` and `apply`:
 - do **not** publish;
-- discard the draft if it only contained this run's changes. Successful items from the same run are discarded too, but a rerun creates them again, because the scripts are idempotent;
+- discard the draft if it only contained this run's changes. Successful items from the same run are discarded too, but a rerun creates them again, because the commands are idempotent;
 - leave the draft untouched if it already had other people's changes, and ask you to review it in the portal.
 
-### Exit codes (all scripts)
+### Exit codes (all commands)
 
 | Code | Meaning |
 |------|---------|
@@ -236,7 +249,7 @@ Credentials are generated in *Infinity Portal → Global Settings → API Keys*,
 
 ### 2. `assets.yaml`
 
-Defines the assets that `deploy-assets-...` will create.
+Defines the assets that `waf-assets deploy` will create.
 
 ```yaml
 configuration:
@@ -251,15 +264,15 @@ assets:
     host: "<optional_host_header>"
 ```
 
-- `profile` — name of the AppSecSaaS profile (not the UUID; the script resolves it).
+- `profile` — name of the AppSecSaaS profile (not the UUID; the tool resolves it).
 - `region` — e.g. `eu-west-1`.
 - `name` — unique asset name.
 - `domain` — one or more URLs (comma-separated string or YAML list), each `https://...`. Normalised (lowercase host, no trailing `/`).
 - `owncertificate`:
-  - `true` → BYOC mode (Bring Your Own Cert). The certificate must be uploaded later with the other script. Sent as `saasCertificateType: "BYOC"`.
+  - `true` → BYOC mode (Bring Your Own Cert). The certificate must be uploaded later with `waf-assets upload` and linked with `waf-assets apply`. Sent as `saasCertificateType: "BYOC"`.
   - `false` → Check Point–managed certificate (auto-provisioned). Sent as `saasCertificateType: "CPManaged"`.
 - `upstream` — backend URL the WAF forwards traffic to.
-- `host` *(optional)* — Host header value sent to the upstream. Useful when the upstream LB does virtual-host routing on a different hostname than the public domain (e.g. AWS ELB routing on the internal hostname). When set, the script applies it via `updateWebApplicationProxySetting` after the asset is created.
+- `host` *(optional)* — Host header value sent to the upstream. Useful when the upstream LB does virtual-host routing on a different hostname than the public domain (e.g. AWS ELB routing on the internal hostname). When set, `waf-assets deploy` applies it via `updateWebApplicationProxySetting` after the asset is created.
 
 ### 3. `certificates.yaml` (upload)
 
@@ -293,25 +306,26 @@ apply:
     certificate_id: "<uuid>"            # or its certificateId
 ```
 
-> The single-file format (an `apply:` section inside `certificates.yaml`, or the old `urls:` list) is no longer accepted. The upload script stops with a message explaining how to move it.
+> The single-file format (an `apply:` section inside `certificates.yaml`, or the old `urls:` list) is no longer accepted. `waf-assets upload` stops with a message explaining how to move it.
 
 ---
 
 ## Recommended execution order
 
-1. Create assets with own certificate (BYOC):
+1. Create the assets:
    ```bash
-   dotenvx run -- deno run -A deploy-assets-checkpoint-waf-saas.ts
+   waf-assets deploy --dry-run   # review the plan
+   waf-assets deploy
    ```
 2. Upload the certificates, then link them to the domains, with a single publish + enforce at the end:
    ```bash
-   dotenvx run -- deno run -A upload-certificates-checkpoint-wafsaas.ts --no-enforce
-   dotenvx run -- deno run -A apply-certificates-checkpoint-wafsaas.ts --dry-run   # review the plan
-   dotenvx run -- deno run -A apply-certificates-checkpoint-wafsaas.ts
+   waf-assets upload --no-enforce
+   waf-assets apply --dry-run    # review the plan
+   waf-assets apply
    ```
 3. *(Only if the portal still shows pending changes — usually not needed)* Force a publish + enforce:
    ```bash
-   dotenvx run -- deno run -A enforce-checkpoint-wafsaas.ts
+   waf-assets enforce
    ```
 
 If every asset is `owncertificate: false` (managed by the WAF), only step 1 is needed.
@@ -323,25 +337,26 @@ Each run produces a timestamped log in the current directory:
 - `YYYY-MM-DD-HH-MM_apply-certificates_output.log`
 - `YYYY-MM-DD-HH-MM_enforce_output.log`
 
-Tip: run `deploy-assets-…` and `apply-certificates-…` with `--dry-run` first to review the plan.
-
 ---
 
 ## Tests
 
 ```bash
-deno test -A tests/
+uv sync          # once: creates .venv with the dev dependencies (pytest)
+uv run pytest
 ```
 
-The tests run offline, with no tenant needed:
-- `tests/api_test.ts`: the API client against a local mock:
+The tests run offline, with no tenant needed. The API is mocked with `httpx.MockTransport` and the certificates come from a throwaway PKI generated on the fly:
+- `tests/test_api.py`: the API client:
   - 401, 5xx, timeouts, GraphQL errors, publish in progress;
   - task polling;
   - publish/enforce decisions;
-  - failed-mutation residue.
-- `tests/certs_test.ts`: certificate validation against a throwaway PKI generated with `openssl` (RSA, EC, PKCS#1, CRLF, reordered chains, PFX, expired certificates).
-- `tests/deploy_validation_test.ts`: YAML validation and the deploy plan.
-- `tests/apply_plan_test.ts`: the apply plan (lookup by portal name or id, SAN, expiry, CPManaged, duplicates, unknown domains) and `certificates.yaml` validation.
+  - failed-mutation residue;
+  - `.env` loading.
+- `tests/test_certs.py`: certificate loading and validation (RSA, EC, PKCS#1, CRLF, reordered chains, modern/legacy/password-less PFX, expired certificates), and the hybrid encryption, which the test decrypts back.
+- `tests/test_deploy.py`: YAML validation, URL normalisation and the deploy plan.
+- `tests/test_apply_plan.py`: the apply plan (lookup by portal name or id, SAN, expiry, CPManaged, duplicates, unknown domains) and `certificates.yaml` validation.
+- `tests/test_commands.py`: end-to-end runs of each command against the mock API.
 
 [tests/TEST-PLAN.md](tests/TEST-PLAN.md) lists every case, including the live ones run against a real tenant.
 
@@ -349,7 +364,7 @@ The tests run offline, with no tenant needed:
 
 ## Large-load optimization
 
-The deploy and upload scripts run `publishAndEnforce` **only once at the end of the loop**, not per element. This drastically reduces total runtime when processing tens or hundreds of assets/certificates, because the `publish + enforce + waitForTask` flow can take from 30 seconds to several minutes per iteration. The scripts also:
+The `deploy`, `upload` and `apply` commands run `publish_and_enforce` **only once at the end of the loop**, not per element. This drastically reduces total runtime when processing tens or hundreds of assets/certificates, because the `publish + enforce + wait_for_task` flow can take from 30 seconds to several minutes per iteration. They also:
 
 - Skip assets that already exist (`getWafAssets`, paginated by 100, + filter by name), certificates already uploaded and links already in place: a rerun with nothing to do does not publish.
 - Accumulate non-fatal errors (a failing cert → log and move on) without aborting the whole batch.

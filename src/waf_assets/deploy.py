@@ -65,7 +65,7 @@ class PlanAction:
 
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 # Host after IDNA: labels of letters, digits, "-" and "_" (the WHATWG parser
-# used by the Deno version accepts "_"). IPv6 literals are handled apart.
+# used by browsers accepts "_"). IPv6 literals are handled apart.
 _URL_HOST_RE = re.compile(r"^[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?(\.[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?)*\.?$")
 
 
@@ -90,8 +90,8 @@ def _remove_dot_segments(path: str) -> str:
 
 
 def normalize_url(raw: str, what: str) -> str:
-    """Normalises an asset/upstream URL like the WHATWG URL parser used by the
-    Deno version: http(s) only, lower-case (punycode) host, default port
+    """Normalises an asset/upstream URL like the WHATWG URL parser (browsers,
+    Node, Deno): http(s) only, lower-case (punycode) host, default port
     dropped, "." / ".." path segments resolved, no credentials / query /
     fragment (an empty "?" or "#" is ignored), no trailing "/"."""
     s = raw.strip()
