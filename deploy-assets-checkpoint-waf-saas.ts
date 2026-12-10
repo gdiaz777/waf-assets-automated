@@ -1,461 +1,249 @@
 // ============================================================================
 // deploy-assets-checkpoint-waf-saas.ts
 // ----------------------------------------------------------------------------
-// Deploys assets (web applications) to Check Point CloudGuard WAF SaaS /
-// Infinity Next from the assets.yaml file. Supports two certificate modes:
-// own certificate (BYOC) and Check Point–managed certificate (CPManaged).
+// Creates Web Application assets in Check Point CloudGuard WAF SaaS /
+// Infinity Next from assets.yaml. Two certificate modes: own certificate
+// (BYOC, uploaded later with upload-certificate-checkpoint-wafsaas.ts) and
+// Check Point-managed (CPManaged).
 //
-// Optimization: publishAndEnforce — expensive because it triggers the
-// validation + propagation of the policy to the whole data plane — is
-// executed ONLY ONCE at the end, after creating all pending assets.
+// Usage:
+//   dotenvx run -- deno run -A deploy-assets-checkpoint-waf-saas.ts [--dry-run] [--no-enforce]
+//     --dry-run     validate assets.yaml, compare with the tenant and print
+//                   the plan; change nothing
+//     --no-enforce  leave the changes pending (apply later with
+//                   enforce-checkpoint-wafsaas.ts)
+//
+// Flow:
+//   1. Validate the whole YAML locally (names, URLs, upstream, flags,
+//      duplicates inside the file).
+//   2. Read every asset of the tenant (paginated) and build a plan:
+//        create       → asset does not exist
+//        skip         → exists (differences in URLs/upstream are reported,
+//                       never changed)
+//        host-update  → exists but its Host header differs from the YAML
+//        conflict     → one of its URLs already belongs to another asset
+//   3. Execute the plan; one failing asset does not stop the batch.
+//   4. A single publish + enforce at the end, only if something is pending.
+//
+// Exit code: 0 all OK, 1 at least one asset / publish / enforce failed,
+// 2 bad usage or configuration.
 // ============================================================================
 
-import { parse as parseYaml } from "jsr:@std/yaml";
+import {
+    ConfigError,
+    credentialsFromEnv,
+    loadYamlFile,
+    Logger,
+    readProfileConfig,
+    runLogPath,
+    WafApiError,
+    WafClient,
+    WebAsset,
+} from "./lib/waf-api.ts";
 
-// GraphQL endpoint of the Infinity Portal for the WAF service.
-// The double slash "//graphql" is the actual URL the portal uses — not a typo.
-const WAF_GRAPHQL_URL = "https://cloudinfra-gw.portal.checkpoint.com/app/waf//graphql";
-
-// Mapping from the YAML "owncertificate" flag to the saasCertificateType
-// enum expected by the API. Both values verified against the live API:
-//   - "BYOC"      → Bring Your Own Certificate (uploaded later via the
-//                   upload-certificate-... script).
-//   - "CPManaged" → Check Point Managed certificate (auto-provisioned).
-const SAAS_CERT_TYPE_BYOC = "BYOC";
-const SAAS_CERT_TYPE_CP_MANAGED = "CPManaged";
-
-// Global process state. Filled in at the start of main() and reused by all
-// functions to avoid having to pass the same arguments around.
-let wafSession: any = null;     // WAF login response (contains the JWT in data.token).
-let PROFILE: string | null = null;       // Target AppSecSaaS profile name.
-let REGION: string | null = null;        // Profile region (e.g. "eu-west-1").
-let PROFILE_PID: string | null = null;   // Profile UUID, resolved at runtime from its name.
-let FILEPATH: string | null = null;      // Output log path with timestamp.
-
-// Loads and parses a YAML file. Returns null if parsing fails.
-async function loadConfig(filename: string) {
-    const configText = await Deno.readTextFile(filename);
-    try {
-        return parseYaml(configText);
-    } catch (error) {
-        console.error("Error parsing YAML:", error);
-        return null;
-    }
-}
-
-// Logs in to the Infinity Portal. Takes the auth URL and the API key
-// credentials (service "Web Application & API Protection") and returns the
-// object with the JWT used as Bearer in every subsequent call.
-async function wafLogin(url: string, clientId: string, accessKey: string) {
-    try {
-        const response = await fetch(url, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ clientId, accessKey }),
-        });
-        if (response.ok) {
-            console.log("Login successful");
-            return await response.json();
-        }
-        console.error("Login failed with status:", response.status);
-        console.error("Error details:", await response.json());
-    } catch (error) {
-        console.error("Error during WAF login:", error);
-    }
-    return null;
-}
-
-// Resolves the profile UUID (PROFILE_PID) from its name, and — critically —
-// its real region. Lists all profiles in the tenant and filters by exact
-// name match against the value configured in the YAML. The region value in
-// assets.yaml is NOT trusted for the actual asset-creation call: it is only
-// used to pick which profile to target if there are several; the region
-// sent to newAssetByWizard always comes from this query (see main()), since
-// a mismatched region silently breaks CPManaged certificate validation.
-async function wafProfiles(): Promise<{ id: string; region: string } | null> {
-    const token = wafSession?.data?.token;
-    const headers = {
-        "Authorization": `Bearer ${token}`,
-        "Content-Type": "application/json",
-    };
-    const body = {
-        operationName: "ConfigProfiles",
-        variables: { filters: { profileType: ["AppSecSaaS"] } },
-        query: "query ConfigProfiles($matchSearch: String, $filters: ProfileFilter, $paging: Paging, $sortBy: SortBy) {\n  getProfiles(\n    matchSearch: $matchSearch\n    filters: $filters\n    paging: $paging\n    sortBy: $sortBy\n  ) {\n    id\n    name\n    profileType\n    ... on AppSecSaaSProfile {\n      region\n      __typename\n    }\n    __typename\n  }\n}\n",
-    };
-    try {
-        const response = await fetch(WAF_GRAPHQL_URL, {
-            method: "POST",
-            headers,
-            body: JSON.stringify(body),
-        });
-        if (response.ok) {
-            const data = await response.json();
-            const profiles = data?.data?.getProfiles?.map((p: any) => ({ id: p.id, name: p.name, region: p.region })) ?? [];
-            console.log("Profiles fetched successfully:", profiles);
-            const match = profiles.find((p: any) => p.name === PROFILE);
-            if (match) {
-                console.log(`Matching profile found: ${match.name} with ID ${match.id}, region ${match.region}`);
-                return { id: match.id, region: match.region };
-            }
-            console.error(`No profile found with the name "${PROFILE}"`);
-        } else {
-            console.error("Failed to fetch profiles. Status:", response.status);
-            console.error("Error details:", await response.json());
-        }
-    } catch (error) {
-        console.error("Error during fetching profiles:", error);
-    }
-    return null;
-}
-
-// Lists assets (web applications) using the new getWafAssets query.
-// The class:["workload"] filter restricts results to application-type assets,
-// replacing the older AssetsName/getAssets query that returned every object.
-// matchSearch performs a partial match — exact-name filtering is done by the
-// caller.
-async function getWafAssets(matchSearch: string | undefined) {
-    const token = wafSession?.data?.token;
-    const headers = {
-        "Authorization": `Bearer ${token}`,
-        "Content-Type": "application/json",
-    };
-    const body = {
-        operationName: "WafAssetsName",
-        variables: {
-            matchSearch: [matchSearch ?? ""],
-            globalObject: false,
-            paging: { offset: 0, limit: 50 },
-            filters: { class: ["workload"] },
-        },
-        query: "query WafAssetsName($matchSearch: [String], $sortBy: SortBy, $globalObject: Boolean, $filters: AssetsFilter, $paging: Paging) {\n  getWafAssets(\n    matchSearch: $matchSearch\n    sortBy: $sortBy\n    globalObject: $globalObject\n    filters: $filters\n    paging: $paging\n  ) {\n    assets {\n      id\n      name\n      assetType\n      __typename\n    }\n    __typename\n  }\n}\n",
-    };
-    const response = await fetch(WAF_GRAPHQL_URL, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(body),
-    });
-    if (response.ok) {
-        console.log("Assets fetched successfully");
-        const data = await response.json();
-        return data?.data?.getWafAssets?.assets?.map((asset: any) => ({ id: asset.id, name: asset.name })) ?? [];
-    }
-    console.error("Failed to fetch assets");
-    console.error("Error data:", await response.json());
-    return null;
-}
-
-// Name-uniqueness pre-flight. Returns true if the name is free.
-// The portal calls this before the wizard to fail fast: it is cheaper to
-// reject here than to receive a mid-create error from newAssetByWizard.
-async function validateName(name: string): Promise<boolean> {
-    const token = wafSession?.data?.token;
-    const headers = {
-        "Authorization": `Bearer ${token}`,
-        "Content-Type": "application/json",
-    };
-    const body = {
-        operationName: "validateName",
-        variables: { name, type: "Asset" },
-        query: "query validateName($name: String!, $type: ObjectType!) {\n  validateName(name: $name, type: $type)\n}\n",
-    };
-    const response = await fetch(WAF_GRAPHQL_URL, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(body),
-    });
-    if (!response.ok) {
-        console.error("validateName HTTP error", response.status);
-        return false;
-    }
-    const data = await response.json();
-    return data?.data?.validateName === true;
-}
-
-// Publishes pending changes (asynchronous). Replaces the old synchronous
-// publishChanges. Returns immediately; validation runs in the background.
-// Actual propagation to the data plane is triggered by enforcePolicy.
-async function asyncPublishChanges() {
-    const token = wafSession?.data?.token;
-    const headers = {
-        "Authorization": `Bearer ${token}`,
-        "Content-Type": "application/json",
-    };
-    const body = {
-        operationName: "asyncPublishChanges",
-        variables: {
-            // Profile types whose configurations get published. Including all
-            // WAF SaaS-relevant types lets a single publish cover mixed
-            // deployments.
-            profileTypes: ["Docker", "CloudGuardAppSecGateway", "Embedded", "Kubernetes", "AppSecSaaS"],
-        },
-        query: "mutation asyncPublishChanges($profileTypes: [ProfileType!], $skipNginxValidation: Boolean) {\n  asyncPublishChanges(\n    profileTypes: $profileTypes\n    skipNginxValidation: $skipNginxValidation\n  )\n}\n",
-    };
-    const response = await fetch(WAF_GRAPHQL_URL, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(body),
-    });
-    if (response.ok) {
-        console.log("Changes published (async) successfully");
-        const data = await response.json();
-        return data?.data?.asyncPublishChanges;
-    }
-    console.error("Failed to publish changes");
-    console.error("Error data:", await response.json());
-    return null;
-}
-
-// Applies the published policy to the enforcement points. Returns an async
-// task that is monitored with waitForTask().
-async function enforcePolicy() {
-    const token = wafSession?.data?.token;
-    const headers = {
-        "Authorization": `Bearer ${token}`,
-        "Content-Type": "application/json",
-    };
-    const body = {
-        operationName: "enforcePolicy",
-        variables: {
-            profileTypes: ["Docker", "CloudGuardAppSecGateway", "Embedded", "Kubernetes", "AppSecSaaS"],
-        },
-        query: "mutation enforcePolicy($profilesIds: [ID!], $profileTypes: [ProfileType!]) {\n  enforcePolicy(profilesIds: $profilesIds, profileTypes: $profileTypes) {\n    id\n    tenantId\n    type\n    status\n    startTime\n    endTime\n    message\n    errorCode\n    referenceId\n    __typename\n  }\n}\n",
-    };
-    const response = await fetch(WAF_GRAPHQL_URL, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(body),
-    });
-    if (response.ok) {
-        console.log("Policy enforced successfully");
-        const data = await response.json();
-        return data?.data?.enforcePolicy;
-    }
-    console.error("Failed to enforce policy");
-    console.error("Error data:", await response.json());
-    return null;
-}
-
-// Polls the task status with a fixed 2s backoff. Exits when the status is no
-// longer InProgress (i.e. Succeeded, Failed, etc.). No attempt cap — a
-// PublishPolicy task that provisions a CPManaged certificate has been
-// observed to stay InProgress for several minutes; bailing out early is what
-// caused enforcePolicy to run against a not-yet-published draft.
-async function waitForTask(taskId: string) {
-    console.log("Waiting for taskId:", taskId);
-    while (true) {
-        const task = await getTask(taskId);
-        const status = task?.status;
-        console.log(`Task status: ${status} (type=${task?.type}, message=${task?.message ?? "-"})`);
-        if (status !== "InProgress") {
-            console.log("Task finished:", JSON.stringify(task));
-            return task;
-        }
-        await new Promise((resolve) => setTimeout(resolve, 2000));
-    }
-}
-
-// Reads the status of an async task by its id. Includes taskData.publishData
-// (validation errors/warnings) and taskData.certificateData — CPManaged
-// certificate issuance shows up here, and is what actually gates a
-// PublishPolicy task's completion. Confirmed against a HAR capture: a
-// PublishPolicy task for a CPManaged asset was still "InProgress" with a
-// fully-null certificateData several minutes in — issuance is genuinely
-// slow, not an artifact of polling too little.
-async function getTask(taskid: string) {
-    const token = wafSession?.data?.token;
-    const headers = {
-        "Authorization": `Bearer ${token}`,
-        "Content-Type": "application/json",
-    };
-    const body = {
-        operationName: "Task",
-        variables: { id: taskid },
-        query: "query Task($id: ID!) {\n  getTask(id: $id) {\n    id\n    type\n    status\n    message\n    taskData {\n      publishData {\n        isValid\n        errors {\n          message\n          __typename\n        }\n        warnings {\n          message\n          __typename\n        }\n        isNginxErrors\n        __typename\n      }\n      certificateData {\n        certificateId\n        status\n        issuedBy\n        __typename\n      }\n      __typename\n    }\n    __typename\n  }\n}\n",
-    };
-    const response = await fetch(WAF_GRAPHQL_URL, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(body),
-    });
-    if (response.ok) {
-        const data = await response.json();
-        return data?.data?.getTask;
-    }
-    console.error("Failed to fetch task");
-    console.error("Error data:", await response.json());
-    return null;
-}
-
-// Adds a Host header rewrite to a Web Application asset. Used when the
-// upstream backend expects a different Host than the one the client used
-// (e.g. clients hit "shop.example.com" but the upstream LB only matches
-// "internal-shop.aws.example.com"). The portal stores this as two proxy
-// setting items: isSetHeader=true plus setHeader="Host:<value>".
-async function setHostHeader(assetId: string, hostHeader: string) {
-    const token = wafSession?.data?.token;
-    const headers = {
-        "Authorization": `Bearer ${token}`,
-        "Content-Type": "application/json",
-    };
-    const body = {
-        operationName: "updateWebApplicationProxySetting",
-        variables: {
-            id: assetId,
-            addProxySettingItems: [
-                { key: "isSetHeader", value: "true" },
-                { key: "setHeader", value: `Host:${hostHeader}` },
-            ],
-            updateProxySettingItems: [],
-            removeProxySettingItems: [],
-        },
-        query: "mutation updateWebApplicationProxySetting($id: ID!, $addProxySettingItems: [WebApplicationProxySettingItemsInput], $removeProxySettingItems: [ID], $updateProxySettingItems: [WebApplicationProxySettingItemsUpdateInput]) {\n  updateWebApplicationProxySetting(\n    id: $id\n    addProxySettingItems: $addProxySettingItems\n    removeProxySettingItems: $removeProxySettingItems\n    updateProxySettingItems: $updateProxySettingItems\n  )\n}\n",
-    };
-    const response = await fetch(WAF_GRAPHQL_URL, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(body),
-    });
-    if (response.ok) {
-        const data = await response.json();
-        if (data?.errors) {
-            console.error("setHostHeader returned errors:", data.errors);
-            return null;
-        }
-        console.log(`Host header set to "${hostHeader}" on asset ${assetId}`);
-        return data?.data?.updateWebApplicationProxySetting;
-    }
-    console.error("Failed to set host header");
-    console.error("Error data:", await response.json());
-    return null;
-}
-
-// Combines publish + wait-for-publish-task + enforce + wait-for-enforce-task.
-//
-// asyncPublishChanges returns a task id (type "PublishPolicy" when polled via
-// getTask) — that task is what actually validates the draft AND, for
-// CPManaged assets, provisions the certificate. It must be awaited for real
-// before enforcing, or enforcePolicy runs against the still-unpublished
-// state and the new/changed assets are left sitting as objectStatus "New"
-// forever (confirmed live: an asset created this way never showed up as
-// deployed, even though every mutation individually reported success).
-// A prior version of this function polled getUnenforcedPublishedSessions
-// with a 60s cap instead, which does not reflect this task's real progress
-// and enforced too early — do not reintroduce that shortcut. Certificate
-// issuance for a CPManaged asset can take several minutes (confirmed via a
-// HAR capture where the publish task was still InProgress after 30+ polls),
-// so this wait is intentionally uncapped.
-async function publishAndEnforce() {
-    console.log("Publishing changes...");
-    const publishTaskId = await asyncPublishChanges();
-    console.log("Publish task id:", publishTaskId);
-    if (!publishTaskId) {
-        console.error("asyncPublishChanges did not return a task id");
-        return false;
-    }
-
-    const publishTask = await waitForTask(publishTaskId);
-    const publishData = publishTask?.taskData?.publishData;
-    if (publishData?.isValid === false) {
-        console.error("Publish is not valid:", publishData);
-        return false;
-    }
-
-    console.log("Enforcing policy...");
-    const enforce = await enforcePolicy();
-    console.log("Enforce result:", enforce);
-
-    const taskId = enforce?.id;
-    console.log("Task ID:", taskId);
-    if (taskId) await waitForTask(taskId);
-    return true;
-}
-
-// Creates an asset (web application) via the wizard.
-//   - ownCertificate: true  → BYOC (the cert is uploaded later with upload-certificate-...)
-//   - ownCertificate: false → CPManaged (cert auto-provisioned by Check Point)
-//
-// Payload verified against a HAR capture of the real portal wizard creating
-// a CPManaged asset (sistemafb.com.br, 2026-09-02), attached to the
-// existing "WAF SaaS Profile":
-//   - profileInput.region must be the profile's REAL region (resolved by
-//     wafProfiles()), not whatever assets.yaml says — a mismatch here is
-//     what silently broke CPManaged certificate validation.
-//   - profileInput also needs isWildcard: false, managedByNginx: false,
-//     profileManagedBy: null.
-//   - No AIGuard block in practiceInput, and APIProtection has exactly 3
-//     modes (no duplicate APIDiscovery entry).
-//
-// NOTE on assetInput.deployCertificateManually: the HAR captures showed
-// `true` even for a CPManaged asset, which looked like it superseded the
-// ownCertificate-based logic below — that was wrong. Confirmed live: setting
-// it unconditionally to true made a CPManaged (owncertificate: false) asset
-// come up in the portal as "My certificates" (BYOC, manual upload) instead
-// of "Certificates managed by Check Point". It IS tied to ownCertificate;
-// the HAR's `true` was just an artifact of that specific capture and is not
-// evidence it should be hardcoded.
-//
-// An earlier HAR capture (from a session where the portal's profile
-// selector was left empty) showed profileInput.id/name sent as "" — that
-// caused the portal to spin up a throwaway extra profile instead of
-// attaching to "WAF SaaS Profile", and is NOT what we want here.
-async function newAssetByWizard(assetData: {
+export interface DesiredAsset {
     name: string;
-    domain: string[];
-    upstream: string;
-    region: string;
-    profileId: string;
-    profileName: string;
-    ownCertificate: boolean;
-}) {
-    const token = wafSession?.data?.token;
-    const headers = {
-        "Authorization": `Bearer ${token}`,
-        "Content-Type": "application/json",
-    };
+    urls: string[];          // normalised
+    ownCertificate: boolean; // true → BYOC, false → CPManaged
+    upstream: string;        // normalised
+    host?: string;           // optional Host header rewrite
+}
 
-    const saasCertificateType = assetData.ownCertificate ? SAAS_CERT_TYPE_BYOC : SAAS_CERT_TYPE_CP_MANAGED;
+export type PlanAction =
+    | { kind: "create"; asset: DesiredAsset }
+    | { kind: "skip"; asset: DesiredAsset; existing: WebAsset; notes: string[] }
+    | { kind: "host-update"; asset: DesiredAsset; existing: WebAsset; notes: string[] }
+    | { kind: "conflict"; asset: DesiredAsset; reason: string };
 
-    const body = {
-        operationName: "newAssetByWizard",
-        variables: {
+// ----------------------------------------------------------------------------
+// Validation (pure, unit-tested)
+// ----------------------------------------------------------------------------
+
+// Normalises an asset/upstream URL: http(s) only, lower-case host, no
+// credentials/query/fragment, no trailing "/" for the root path.
+export function normalizeUrl(raw: string, what: string): string {
+    let u: URL;
+    try {
+        u = new URL(raw.trim());
+    } catch {
+        throw new Error(`${what} "${raw}" is not a valid URL (expected https://host[:port][/path])`);
+    }
+    if (u.protocol !== "https:" && u.protocol !== "http:") throw new Error(`${what} "${raw}": scheme must be http or https`);
+    if (!u.hostname) throw new Error(`${what} "${raw}": missing host`);
+    if (u.username || u.password) throw new Error(`${what} "${raw}": credentials in the URL are not allowed`);
+    if (u.search || u.hash) throw new Error(`${what} "${raw}": query string / fragment not allowed`);
+    const path = u.pathname === "/" ? "" : u.pathname.replace(/\/+$/, "");
+    return `${u.protocol}//${u.host.toLowerCase()}${path}`;
+}
+
+const HOST_RE = /^(?=.{1,253}$)[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*(:\d{1,5})?$/;
+
+// Validates the `assets:` list. Returns the valid assets and one error per
+// invalid entry (invalid entries are skipped, the rest can still run).
+export function validateAssets(raw: unknown): { assets: DesiredAsset[]; errors: string[] } {
+    const errors: string[] = [];
+    const assets: DesiredAsset[] = [];
+    if (!Array.isArray(raw) || raw.length === 0) {
+        return { assets, errors: ["assets: must be a non-empty list"] };
+    }
+    const seenNames = new Map<string, number>();
+    const seenUrls = new Map<string, string>();
+
+    raw.forEach((entry: any, i: number) => {
+        const where = `assets[${i}]${entry?.name ? ` (${entry.name})` : ""}`;
+        const errs: string[] = [];
+        if (!entry || typeof entry !== "object") {
+            errors.push(`${where}: must be a mapping`);
+            return;
+        }
+        const name = typeof entry.name === "string" ? entry.name.trim() : "";
+        if (!name) errs.push("name is required");
+
+        let urls: string[] = [];
+        const rawUrls: unknown[] = typeof entry.domain === "string"
+            ? entry.domain.split(",").map((s: string) => s.trim()).filter(Boolean)
+            : Array.isArray(entry.domain) ? entry.domain : [];
+        if (rawUrls.length === 0) errs.push("domain is required (string with comma-separated URLs, or a list)");
+        for (const r of rawUrls) {
+            if (typeof r !== "string") { errs.push(`domain entry ${JSON.stringify(r)} is not a string`); continue; }
+            try { urls.push(normalizeUrl(r, "domain")); } catch (e) { errs.push((e as Error).message); }
+        }
+        urls = [...new Set(urls)];
+
+        if (typeof entry.owncertificate !== "boolean") {
+            errs.push(`owncertificate must be true (BYOC) or false (CPManaged), got ${JSON.stringify(entry.owncertificate)}`);
+        }
+
+        let upstream = "";
+        if (typeof entry.upstream !== "string" || !entry.upstream.trim()) errs.push("upstream is required");
+        else {
+            try { upstream = normalizeUrl(entry.upstream, "upstream"); } catch (e) { errs.push((e as Error).message); }
+        }
+
+        let host: string | undefined;
+        if (entry.host !== undefined && entry.host !== null && entry.host !== "") {
+            if (typeof entry.host !== "string" || !HOST_RE.test(entry.host.trim())) {
+                errs.push(`host "${entry.host}" must be a hostname[:port], without scheme or path`);
+            } else host = entry.host.trim();
+        }
+
+        // Duplicates inside the YAML.
+        if (name) {
+            if (seenNames.has(name)) errs.push(`duplicate name (also assets[${seenNames.get(name)}])`);
+            else seenNames.set(name, i);
+        }
+        for (const u of urls) {
+            const owner = seenUrls.get(u.toLowerCase());
+            if (owner && owner !== name) errs.push(`URL ${u} is also used by asset "${owner}" in this file`);
+            else seenUrls.set(u.toLowerCase(), name);
+        }
+
+        if (errs.length) errors.push(`${where}: ${errs.join("; ")}`);
+        else assets.push({ name, urls, ownCertificate: entry.owncertificate, upstream, host });
+    });
+    return { assets, errors };
+}
+
+// Current Host header rewrite of an asset, if any.
+export function currentHost(a: WebAsset): string | undefined {
+    const enabled = a.proxySetting.find((p) => p.key === "isSetHeader")?.value === "true";
+    const header = a.proxySetting.find((p) => p.key === "setHeader" && /^host:/i.test(p.value));
+    return enabled && header ? header.value.replace(/^host:\s*/i, "") : undefined;
+}
+
+// Compares the desired assets with the tenant and decides what to do.
+export function buildPlan(desired: DesiredAsset[], existing: WebAsset[]): PlanAction[] {
+    const byName = new Map(existing.map((a) => [a.name, a]));
+    const urlOwner = new Map<string, string>();
+    for (const a of existing) {
+        for (const u of a.urls) {
+            try { urlOwner.set(normalizeUrl(u, "url").toLowerCase(), a.name); } catch { /* ignore odd stored values */ }
+        }
+    }
+
+    return desired.map((asset): PlanAction => {
+        const ex = byName.get(asset.name);
+        if (ex) {
+            const notes: string[] = [];
+            const exUrls = new Set(ex.urls.map((u) => { try { return normalizeUrl(u, "url").toLowerCase(); } catch { return u; } }));
+            const missing = asset.urls.filter((u) => !exUrls.has(u.toLowerCase()));
+            if (missing.length) notes.push(`URLs in the YAML but not in the asset (not changed): ${missing.join(", ")}`);
+            if (ex.upstream && asset.upstream && normalizeUrl(ex.upstream, "upstream") !== asset.upstream) {
+                notes.push(`upstream differs: tenant ${ex.upstream}, YAML ${asset.upstream} (not changed)`);
+            }
+            if (ex.assetType && ex.assetType !== "WebApplication") notes.push(`existing asset is of type ${ex.assetType}`);
+            if (asset.host && currentHost(ex) !== asset.host) return { kind: "host-update", asset, existing: ex, notes };
+            return { kind: "skip", asset, existing: ex, notes };
+        }
+        for (const u of asset.urls) {
+            const owner = urlOwner.get(u.toLowerCase());
+            if (owner) return { kind: "conflict", asset, reason: `URL ${u} already belongs to asset "${owner}"` };
+        }
+        return { kind: "create", asset };
+    });
+}
+
+// ----------------------------------------------------------------------------
+// API calls specific to assets
+// ----------------------------------------------------------------------------
+
+// Name-uniqueness pre-flight (the portal calls it before the wizard). Catches
+// names reserved by other object types.
+async function validateName(client: WafClient, name: string): Promise<boolean> {
+    const data = await client.gql(
+        "validateName",
+        "query validateName($name: String!, $type: ObjectType!) {\n  validateName(name: $name, type: $type)\n}\n",
+        { name, type: "Asset" },
+    );
+    return data?.validateName === true;
+}
+
+// Creates the asset with the portal wizard. Payload verified against HAR
+// captures of the real wizard:
+//   - profileInput.region must be the profile's REAL region (a mismatch
+//     silently breaks CPManaged certificate validation).
+//   - profileInput.id/name must be the existing profile; empty values make
+//     the portal create a throwaway profile.
+//   - deployCertificateManually follows ownCertificate (hardcoding true makes
+//     CPManaged assets show up as "My certificates").
+//   - No AIGuard block; APIProtection has exactly 3 modes.
+async function newAssetByWizard(
+    client: WafClient,
+    a: DesiredAsset,
+    profile: { id: string; name: string; region: string },
+): Promise<string> {
+    const data = await client.gql(
+        "newAssetByWizard",
+        "mutation newAssetByWizard($assetType: AssetType!, $assetInput: wizardAssetInput!, $profileInput: wizardProfileInput!, $zoneInput: wizardZoneInput, $parameterInput: wizardParameterInput, $practiceInput: [wizardPracticeInput], $reportTriggerInput: wizardReportTriggerInput) {\n  newAssetByWizard(\n    assetType: $assetType\n    assetInput: $assetInput\n    profileInput: $profileInput\n    zoneInput: $zoneInput\n    parameterInput: $parameterInput\n    practiceInput: $practiceInput\n    reportTriggerInput: $reportTriggerInput\n  ) {\n    id\n    name\n  }\n}\n",
+        {
             assetType: "WebApplication",
-            // Asset (web application) data.
             assetInput: {
-                name: assetData.name,
-                URLs: assetData.domain,                  // Array of https://... URLs
+                name: a.name,
+                URLs: a.urls,
                 tags: [],
-                stage: "Staging",                        // Initial deployment stage
-                // AIGuard/LLM fields — empty when not applicable:
+                stage: "Staging",
                 uriPromptPairs: [],
                 expectedPrompts: "wide",
                 expectedUsers: "all",
                 applicationDescription: "",
                 llmModel: "",
-                // How to identify the real client behind a proxy/CDN:
                 sourceIdentifiers: [{ sourceIdentifier: "XForwardedFor", values: [] }],
-                deployCertificateManually: assetData.ownCertificate,
+                deployCertificateManually: a.ownCertificate,
                 state: "Active",
-                upstreamURL: assetData.upstream,
+                upstreamURL: a.upstream,
             },
-            // Data of the profile the asset is attached to. region MUST be
-            // the profile's real region (see wafProfiles()) — a mismatched
-            // region here is what broke CPManaged certificate validation.
             profileInput: {
-                name: assetData.profileName,
-                id: assetData.profileId,
+                name: profile.name,
+                id: profile.id,
                 profileType: "AppSecSaaS",
-                region: assetData.region,
-                saasCertificateType,                      // ← key driver of the BYOC vs CPManaged choice
+                region: profile.region,
+                saasCertificateType: a.ownCertificate ? "BYOC" : "CPManaged",
                 isWildcard: false,
                 managedByNginx: false,
                 profileManagedBy: null,
             },
             zoneInput: {},
-            // Source policy for the behaviour engine.
             parameterInput: { numOfSources: 3, sourcesIdentifiers: [] },
-            // Default security practices. Mirrors exactly the modes the
-            // portal wizard applies.
             practiceInput: [
                 {
                     practiceType: "WebApplication",
@@ -476,222 +264,165 @@ async function newAssetByWizard(assetData: {
             ],
             reportTriggerInput: {},
         },
-        query: "mutation newAssetByWizard($assetType: AssetType!, $assetInput: wizardAssetInput!, $profileInput: wizardProfileInput!, $zoneInput: wizardZoneInput, $parameterInput: wizardParameterInput, $practiceInput: [wizardPracticeInput], $reportTriggerInput: wizardReportTriggerInput) {\n  newAssetByWizard(\n    assetType: $assetType\n    assetInput: $assetInput\n    profileInput: $profileInput\n    zoneInput: $zoneInput\n    parameterInput: $parameterInput\n    practiceInput: $practiceInput\n    reportTriggerInput: $reportTriggerInput\n  ) {\n    id\n    name\n    assetType\n    profiles {\n      id\n      name\n      __typename\n    }\n    practices {\n      practice {\n        id\n        category\n        __typename\n      }\n      triggers {\n        id\n        name\n        __typename\n      }\n      __typename\n    }\n    __typename\n  }\n}\n",
-    };
-
-    const response = await fetch(WAF_GRAPHQL_URL, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(body),
-    });
-    if (response.ok) {
-        const data = await response.json();
-        // GraphQL can return 200 OK with errors in data.errors.
-        if (data?.errors) {
-            console.error("newAssetByWizard returned errors:", data.errors);
-            return null;
-        }
-        console.log("Asset created successfully");
-        return data?.data?.newAssetByWizard;
-    }
-    console.error("Failed to create asset");
-    console.error("Error data:", await response.json());
-    return null;
-}
-
-// Creation wrapper: translates the YAML format into the object expected by
-// newAssetByWizard. After successful creation, applies the optional Host
-// header rewrite via setHostHeader. Returns true if the asset was created
-// (so main() can decide whether to publish at the end), false if it failed
-// or was skipped.
-async function createAsset(assetData: any): Promise<boolean> {
-    const { ASSET_DOMAIN, ASSET_NAME, ASSET_CERTIFICATE_TYPE, ASSET_UPSTREAM, ASSET_HOST } = assetData;
-
-    const ownCertificate = ASSET_CERTIFICATE_TYPE === true;
-    if (ASSET_CERTIFICATE_TYPE !== true && ASSET_CERTIFICATE_TYPE !== false) {
-        console.error("No certificate type provided");
-        return false;
-    }
-
-    const assetDataForNewAsset = {
-        name: ASSET_NAME,
-        domain: ASSET_DOMAIN,
-        upstream: ASSET_UPSTREAM,
-        region: REGION!,
-        profileId: PROFILE_PID!,
-        profileName: PROFILE!,
-        ownCertificate,
-    };
-    console.log(
-        ownCertificate
-            ? "Adding new Asset with own (BYOC) certificate:"
-            : "Adding new Asset with WAF-managed certificate:",
-        assetDataForNewAsset,
     );
-
-    const asset = await newAssetByWizard(assetDataForNewAsset);
-    if (!asset) {
-        await writeToFile(FILEPATH!, `FAIL to create Asset ${ASSET_NAME}\n`);
-        return false;
-    }
-
-    console.log("Asset created with ID:", asset.id);
-
-    // Optional Host header rewrite. Only invoked when the YAML supplies a
-    // host value. A failure here does not undo the asset creation — the
-    // asset is logged as created and the host failure is logged separately.
-    if (ASSET_HOST) {
-        const headerResult = await setHostHeader(asset.id, ASSET_HOST);
-        if (headerResult === null) {
-            await writeToFile(FILEPATH!, `Asset ${ASSET_NAME} created but Host header FAILED\n`);
-        } else {
-            await writeToFile(FILEPATH!, `Asset ${ASSET_NAME} created (id ${asset.id}) with Host=${ASSET_HOST}\n`);
-        }
-    } else {
-        await writeToFile(FILEPATH!, `Asset ${ASSET_NAME} created (id ${asset.id})\n`);
-    }
-    return true;
+    const id = data?.newAssetByWizard?.id;
+    if (!id) throw new WafApiError("newAssetByWizard returned no asset id");
+    return id;
 }
 
-// Discards the tenant change draft. Used as a rollback when publish fails so
-// no dangling configuration affects subsequent script runs.
-async function discardChanges(): Promise<any> {
-    const token = wafSession?.data?.token;
-    const headers = {
-        "Authorization": `Bearer ${token}`,
-        "Content-Type": "application/json",
-    };
-    const body = {
-        operationName: "discardChanges",
-        variables: {},
-        query: "mutation discardChanges {\n  discardChanges\n}\n",
-    };
-    try {
-        const response = await fetch(WAF_GRAPHQL_URL, {
-            method: "POST",
-            headers,
-            body: JSON.stringify(body),
-        });
-        if (response.ok) {
-            console.log("Changes discarded successfully");
-            const data = await response.json();
-            return data?.data?.discardChanges;
-        }
-        console.error("Failed to discard changes");
-        console.error("Error data:", await response.json());
-    } catch (error) {
-        console.error("Error discarding changes:", error);
-    }
-    return null;
+// Sets (or changes) the Host header rewrite. The portal stores it as two
+// proxy setting items: isSetHeader=true and setHeader="Host:<value>".
+async function setHostHeader(client: WafClient, asset: { id: string; proxySetting: WebAsset["proxySetting"] }, host: string) {
+    const add: { key: string; value: string }[] = [];
+    const update: { id: string; key: string; value: string }[] = [];
+    const isSet = asset.proxySetting.find((p) => p.key === "isSetHeader");
+    const header = asset.proxySetting.find((p) => p.key === "setHeader" && /^host:/i.test(p.value));
+    if (!isSet) add.push({ key: "isSetHeader", value: "true" });
+    else if (isSet.value !== "true") update.push({ id: isSet.id, key: "isSetHeader", value: "true" });
+    if (!header) add.push({ key: "setHeader", value: `Host:${host}` });
+    else update.push({ id: header.id, key: "setHeader", value: `Host:${host}` });
+
+    const data = await client.gql(
+        "updateWebApplicationProxySetting",
+        "mutation updateWebApplicationProxySetting($id: ID!, $addProxySettingItems: [WebApplicationProxySettingItemsInput], $removeProxySettingItems: [ID], $updateProxySettingItems: [WebApplicationProxySettingItemsUpdateInput]) {\n  updateWebApplicationProxySetting(\n    id: $id\n    addProxySettingItems: $addProxySettingItems\n    removeProxySettingItems: $removeProxySettingItems\n    updateProxySettingItems: $updateProxySettingItems\n  )\n}\n",
+        { id: asset.id, addProxySettingItems: add, updateProxySettingItems: update, removeProxySettingItems: [] },
+    );
+    if (data?.updateWebApplicationProxySetting === false) throw new WafApiError("updateWebApplicationProxySetting returned false");
 }
 
-// Append to a log file. Errors are silently ignored to avoid breaking the
-// main flow because of an IO problem on the log.
-async function writeToFile(filePath: string, input: string) {
-    try {
-        await Deno.writeTextFile(filePath, input, { append: true });
-    } catch (_error) { /* ignore */ }
+// ----------------------------------------------------------------------------
+// Main
+// ----------------------------------------------------------------------------
+
+function describe(p: PlanAction): string {
+    const a = p.asset;
+    const cert = a.ownCertificate ? "BYOC" : "CPManaged";
+    switch (p.kind) {
+        case "create": return `CREATE    ${a.name} [${cert}] ${a.urls.join(", ")} → ${a.upstream}${a.host ? ` (Host: ${a.host})` : ""}`;
+        case "skip": return `EXISTS    ${a.name} (${p.existing.id}) — skipped`;
+        case "host-update": return `HOST      ${a.name} (${p.existing.id}) — Host header ${currentHost(p.existing) ?? "(none)"} → ${a.host}`;
+        case "conflict": return `CONFLICT  ${a.name} — ${p.reason}`;
+    }
 }
 
-async function main() {
-    // Timestamped run log in the current directory.
-    const now = new Date();
-    const formattedDate = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}-${String(now.getHours()).padStart(2, "0")}-${String(now.getMinutes()).padStart(2, "0")}`;
-    FILEPATH = `./${formattedDate}_deploy-assets_output.log`;
+async function main(): Promise<number> {
+    const args = Deno.args;
+    const unknown = args.filter((a) => !["--dry-run", "--no-enforce"].includes(a));
+    if (unknown.length) {
+        console.error(`Unknown argument(s): ${unknown.join(" ")}\nUsage: deploy-assets-checkpoint-waf-saas.ts [--dry-run] [--no-enforce]`);
+        return 2;
+    }
+    const dryRun = args.includes("--dry-run");
+    const noEnforce = args.includes("--no-enforce");
+    const log = new Logger(dryRun ? null : runLogPath("deploy-assets"));
 
-    // 1. Load configuration (assets.yaml) and credentials (.env via dotenvx).
-    const config: any = await loadConfig("assets.yaml");
-    console.log("config:", JSON.stringify(config, null, 2));
-
-    PROFILE = config.configuration.profile;
-    REGION = config.configuration.region;
-    console.log("Profile and Region loaded:", PROFILE, REGION);
-
-    const url = Deno.env.get("WAFAUTHURL")!;
-    const clientId = Deno.env.get("WAFKEY")!;
-    const accessKey = Deno.env.get("WAFSECRET")!;
-
-    // 2. Login + resolve profile UUID (only once for the whole batch).
-    wafSession = await wafLogin(url, clientId, accessKey);
-    if (!wafSession) {
-        console.error("Failed to login to WAF");
-        return;
+    // 1. Local validation — before touching the API.
+    const config = await loadYamlFile("assets.yaml");
+    const { profile: profileName, region: yamlRegion } = readProfileConfig(config, "assets.yaml");
+    const { assets, errors: validationErrors } = validateAssets(config.assets);
+    for (const e of validationErrors) log.error(`INVALID ${e}`);
+    if (assets.length === 0) {
+        log.error("No valid assets to process.");
+        return validationErrors.length ? 2 : 0;
     }
 
-    const profile = await wafProfiles();
-    if (!profile) {
-        console.error("Failed to get WAF profile ID");
-        return;
+    // 2. Tenant state + plan.
+    const client = new WafClient({ ...credentialsFromEnv(), logger: log });
+    const profile = await client.resolveProfile(profileName, yamlRegion);
+    const existing = await client.listWebAssets();
+    const plan = buildPlan(assets, existing);
+
+    log.info(`Plan (${dryRun ? "dry run" : "execute"}):`);
+    for (const p of plan) {
+        log.info(`  ${describe(p)}`);
+        if (p.kind === "skip" || p.kind === "host-update") for (const n of p.notes) log.warn(`    ${p.asset.name}: ${n}`);
     }
-    PROFILE_PID = profile.id;
-    // Override the YAML region with the profile's real region — required by
-    // newAssetByWizard for CPManaged certificate validation to succeed.
-    REGION = profile.region;
-    console.log("Using real profile region for asset creation:", REGION);
+    const failures: string[] = [...validationErrors];
+    for (const p of plan) if (p.kind === "conflict") failures.push(`${p.asset.name}: ${p.reason}`);
+    if (dryRun) {
+        log.info(`Dry run: ${plan.filter((p) => p.kind === "create").length} to create, ${plan.filter((p) => p.kind === "host-update").length} Host updates, ${failures.length} problem(s). Nothing changed.`);
+        return failures.length ? 1 : 0;
+    }
 
-    if (!config?.assets) return;
+    // Changes already pending (someone working in the portal, or a previous
+    // failed run) would be published together with ours. Report it, and do
+    // not auto-discard on failure in that case.
+    const before = await client.pendingState();
+    if (before.draftChanges > 0) {
+        log.warn(`The tenant already has ${before.draftChanges} unpublished change(s) not made by this run — they will be published too, and will not be discarded if the publish fails.`);
+    }
 
-    // 3. Loop over every asset in the YAML — only CREATE here, do not publish
-    //    yet. We accumulate the count of created assets; if at least one was
-    //    created we trigger a single publishAndEnforce at the end (large-batch
-    //    optimization).
-    let createdCount = 0;
-
-    for (const asset of config.assets) {
-        // The YAML allows several URLs separated by comma — split them.
-        const assetDomainsArray = asset.domain.split(",").map((d: string) => d.trim());
-        const assetDataInput = {
-            ASSET_DOMAIN: assetDomainsArray,
-            ASSET_NAME: asset.name,
-            ASSET_CERTIFICATE_TYPE: asset.owncertificate,
-            ASSET_HOST: asset.host,
-            ASSET_UPSTREAM: asset.upstream,
-        };
-
-        console.log("--------- ASSET ", assetDataInput.ASSET_NAME, "started ---------");
-
-        // Idempotency: if an asset with that name already exists, skip it.
-        const specificAsset = await getWafAssets(assetDataInput.ASSET_NAME);
-        const matchingAsset = specificAsset?.find((a: any) => a.name === assetDataInput.ASSET_NAME);
-
-        if (matchingAsset !== undefined) {
-            console.log("Asset", matchingAsset.name, "already exists with ID", matchingAsset.id, "Skipping Asset");
-            await writeToFile(FILEPATH, `Asset ${matchingAsset.name} already exists with ID ${matchingAsset.id}\n`);
-        } else {
-            // Uniqueness pre-flight before invoking the wizard. If the name
-            // is already reserved by another object type, skip immediately.
-            const nameFree = await validateName(assetDataInput.ASSET_NAME);
-            if (!nameFree) {
-                console.error(`Asset name "${assetDataInput.ASSET_NAME}" is not valid/unique. Skipping.`);
-                await writeToFile(FILEPATH, `FAIL invalid name ${assetDataInput.ASSET_NAME}\n`);
+    // 3. Execute.
+    let created = 0, hostUpdated = 0;
+    for (const p of plan) {
+        if (p.kind === "skip" || p.kind === "conflict") continue;
+        const a = p.asset;
+        try {
+            if (p.kind === "create") {
+                if (!(await validateName(client, a.name))) throw new Error(`name "${a.name}" is not valid or already used by another object`);
+                const id = await client.guardedMutation(`newAssetByWizard ${a.name}`, () => newAssetByWizard(client, a, profile));
+                created++;
+                log.info(`CREATED ${a.name} (${id}) [${a.ownCertificate ? "BYOC" : "CPManaged"}]`);
+                if (a.host) {
+                    try {
+                        await client.guardedMutation(`Host header ${a.name}`, () => setHostHeader(client, { id, proxySetting: [] }, a.host!));
+                        log.info(`HOST    ${a.name}: Host ${a.host}`);
+                    } catch (e) {
+                        failures.push(`${a.name}: created, but Host header failed: ${(e as Error).message}`);
+                        log.error(`${a.name}: created, but Host header failed (re-run to retry): ${(e as Error).message}`);
+                    }
+                }
             } else {
-                console.log("NEW asset:", assetDataInput);
-                const created = await createAsset(assetDataInput);
-                if (created) createdCount++;
+                await client.guardedMutation(`Host header ${a.name}`, () => setHostHeader(client, p.existing, a.host!));
+                hostUpdated++;
+                log.info(`HOST    ${a.name}: Host ${currentHost(p.existing) ?? "(none)"} → ${a.host}`);
             }
+        } catch (e) {
+            failures.push(`${a.name}: ${(e as Error).message}`);
+            log.error(`FAILED  ${a.name}: ${(e as Error).message}`);
         }
-        console.log("--------- ASSET ", assetDataInput.ASSET_NAME, "end ---------");
     }
 
-    // 4. Publish + enforce ONCE at the end. Run unconditionally so any
-    //    pending session left over from a previous failed run also gets
-    //    applied. publishAndEnforce is internally a no-op when there is
-    //    nothing to publish or enforce.
-    if (createdCount > 0) {
-        console.log(`========== Publishing ${createdCount} new asset(s) in a single batch ==========`);
+    // 4. Single publish + enforce — never when a failed call left residue in
+    // the draft (it could contain a half-applied change).
+    if (client.dirty) {
+        failures.push("a failed call left changes in the draft — not published");
+        log.error("A failed call left changes in the draft — NOT publishing.");
+        if (before.draftChanges === 0) {
+            log.warn("Discarding this run's draft (successful items included). Fix the errors and re-run: completed items are skipped.");
+            try { await client.discardChanges(); } catch (e) { log.error(`discardChanges failed: ${(e as Error).message}`); }
+        } else {
+            log.warn("Draft left as is (it also contains changes not made by this run). Review it in the portal before publishing.");
+        }
+    } else if (noEnforce) {
+        log.info("--no-enforce: changes left pending. Apply them with enforce-checkpoint-wafsaas.ts.");
     } else {
-        console.log("No new assets created; running publish/enforce anyway in case of pending sessions.");
+        const r = await client.publishAndEnforce();
+        if (!r.ok) {
+            failures.push(`publish/enforce: ${r.reason}`);
+            log.error(`Publish/enforce failed: ${r.reason}`);
+            if (!r.published && before.draftChanges === 0 && (created || hostUpdated)) {
+                // The draft only holds this run's changes: roll back so the
+                // next run starts clean.
+                log.warn("Discarding this run's unpublished changes...");
+                try { await client.discardChanges(); } catch (e) { log.error(`discardChanges failed: ${(e as Error).message}`); }
+            } else if (!r.published) {
+                log.warn("Draft left as is (it contains changes not made by this run). Review it in the portal.");
+            }
+        } else {
+            log.info(`Publish/enforce: ${r.reason}`);
+        }
     }
-    const ok = await publishAndEnforce();
-    if (!ok) {
-        console.error("Publish/enforce failed. Discarding changes...");
-        await discardChanges();
-        await writeToFile(FILEPATH, `BATCH publish/enforce FAILED for ${createdCount} asset(s)\n`);
-    } else if (createdCount > 0) {
-        await writeToFile(FILEPATH, `BATCH publish/enforce OK for ${createdCount} asset(s)\n`);
-    }
+
+    log.info(`Summary: ${created} created, ${hostUpdated} Host updated, ${plan.filter((p) => p.kind === "skip").length} skipped, ${failures.length} problem(s).`);
+    return failures.length ? 1 : 0;
 }
 
-main()
-    .then(() => console.log("done"))
-    .catch((error) => console.error("Error:", error));
+if (import.meta.main) {
+    main()
+        .then((code) => Deno.exit(code))
+        .catch((error) => {
+            console.error(error instanceof ConfigError ? `Configuration error: ${error.message}` : `Error: ${error?.message ?? error}`);
+            Deno.exit(error instanceof ConfigError ? 2 : 1);
+        });
+}
