@@ -2,14 +2,14 @@
 
 Two levels:
 
-- **Offline** (`deno test -A tests/`, no tenant). These run on every change: a mock of the auth + GraphQL API, a throwaway PKI generated with `openssl`, and pure functions.
-- **Live**: run against a real WAF SaaS tenant (Dec 2026) with throwaway `qa-*` assets, a Let's Encrypt wildcard certificate (`*.qa.example.net`) and a CPManaged asset. All resources were deleted at the end.
+- **Offline** (`uv run pytest`, no tenant). These run on every change: a mock of the auth + GraphQL API (`httpx.MockTransport`), a throwaway PKI generated with `cryptography`, pure functions, and end-to-end runs of each command.
+- **Live**: run against a real WAF SaaS tenant (Dec 2026) with throwaway `qa-*` assets, a Let's Encrypt wildcard certificate (`*.qa.example.net`) and a CPManaged asset. All resources were deleted at the end. Sections 4–9 were run with the earlier TypeScript implementation of the same logic, which has since been replaced by this Python tool; section 10 repeats the key cases with `waf-assets`, and its dry-run output was identical to the TypeScript version on the same input.
 
 Legend: ✅ favourable path · ❌ unfavourable path (the expected result is a controlled error) · Result = what was observed.
 
 ---
 
-## 1. Offline: `tests/api_test.ts` (WafClient vs mock API)
+## 1. Offline: `tests/test_api.py` (WafClient vs mock API)
 
 | # | Case | Type | Expected | Result |
 |---|------|------|----------|--------|
@@ -19,17 +19,17 @@ Legend: ✅ favourable path · ❌ unfavourable path (the expected result is a c
 | A4 | 503 then OK on a query | ✅ | succeeds after a retry | pass |
 | A5 | 502 on a mutation | ❌ | **not** retried (1 call) | pass |
 | A6 | "current session is publishing" ×3, then OK, on a mutation | ✅ | waits and retries, succeeds | pass |
-| A7 | "current session is publishing" forever | ❌ | error after `busyRetries` | pass |
+| A7 | "current session is publishing" forever | ❌ | error after `busy_retries` | pass |
 | A8 | Non-JSON body with 200 | ❌ | "non-JSON" error | pass |
 | A9 | 401 once (mutation) | ✅ | re-login + 1 retry | pass |
 | A10 | Persistent 401 | ❌ | error after one re-login | pass |
 | A11 | Token close to expiry | ✅ | renewed before the call | pass |
 | A12 | Request timeout | ❌ | retried for queries, then error | pass |
 | A13 | Login 403 | ❌ | clear error | pass |
-| A14 | `waitForTask`: transient polling errors | ✅ | keeps polling, returns the final task | pass |
-| A15 | `waitForTask`: persistent polling errors | ❌ | gives up after N consecutive errors (never "done") | pass |
-| A16 | `waitForTask`: task never ends | ❌ | timeout error | pass |
-| A17 | `publishAndEnforce`: nothing pending | ✅ | no publish, no enforce | pass |
+| A14 | `wait_for_task`: transient polling errors | ✅ | keeps polling, returns the final task | pass |
+| A15 | `wait_for_task`: persistent polling errors | ❌ | gives up after N consecutive errors (never "done") | pass |
+| A16 | `wait_for_task`: task never ends | ❌ | timeout error | pass |
+| A17 | `publish_and_enforce`: nothing pending | ✅ | no publish, no enforce | pass |
 | A18 | draft changes | ✅ | publish → wait → enforce → wait | pass |
 | A19 | only published-not-enforced | ✅ | enforce only | pass |
 | A20 | `force` with nothing pending | ✅ | enforce only | pass |
@@ -37,14 +37,14 @@ Legend: ✅ favourable path · ❌ unfavourable path (the expected result is a c
 | A22 | publish `isValid:false` | ❌ | `ok:false`, no enforce | pass |
 | A23 | EnforcePolicy task `Failed` | ❌ | `ok:false, published:true` | pass |
 | A24 | pending state unreadable | ❌ | `ok:false`, nothing done | pass |
-| A25 | `resolveProfile`: region mismatch / unknown profile | ✅/❌ | real region + warning / `ConfigError` | pass |
-| A26 | `listWebAssets` with more than 100 assets | ✅ | paginated, all returned | pass |
-| A27 | `guardedMutation`: success (also `void`) | ✅ | not dirty | pass |
+| A25 | `resolve_profile`: region mismatch / unknown profile | ✅/❌ | real region + warning / `ConfigError` | pass |
+| A26 | `list_web_assets` with more than 100 assets | ✅ | paginated, all returned | pass |
+| A27 | `guarded_mutation`: success (also `None`) | ✅ | not dirty | pass |
 | A28 | failure that grows the draft | ❌ | `dirty`, error rethrown | pass |
 | A29 | clean failure (draft unchanged) | ❌ | not dirty | pass |
 | A30 | draft count unreadable | ❌ | `dirty` (fail safe) | pass |
 
-## 2. Offline: `tests/certs_test.ts` (certificate material)
+## 2. Offline: `tests/test_certs.py` (certificate material)
 
 | # | Case | Type | Result |
 |---|------|------|--------|
@@ -53,25 +53,29 @@ Legend: ✅ favourable path · ❌ unfavourable path (the expected result is a c
 | C3 | CRLF line endings | ✅ normalised | pass |
 | C4 | PKCS#1 key | ✅ converted to PKCS#8 | pass |
 | C5 | Reversed chain / unrelated extra certificate | ✅ rebuilt / dropped, with a warning | pass |
-| C6 | PFX: modern, legacy (`-legacy`), no password | ✅ | pass |
+| C6 | PFX: modern, legacy (3DES, also one made by `openssl -legacy`), no password; unreadable / junk PFX file | ✅/❌ | pass |
 | C7 | Self-signed, leaf only, expires in < 30 days | ✅ with warnings | pass |
 | C8 | Key does not match the certificate | ❌ rejected | pass |
 | C9 | Expired certificate | ❌ rejected | pass |
 | C10 | Wrong PFX password / missing env var | ❌ rejected | pass |
 | C11 | Encrypted private key | ❌ rejected | pass |
-| C12 | `certCovers`: exact name, single-label wildcard (not deeper), case-insensitive | ✅/❌ | pass |
+| C12 | `cert_covers`: exact name, single-label wildcard (not deeper), case-insensitive | ✅/❌ | pass |
 | C13 | Display name = YAML `name` (PEM and PFX); empty name rejected | ✅/❌ | pass |
+| C14 | Hybrid encryption decrypted back in the test; public key with or without PEM armour | ✅ | pass |
+| C15 | `explain_create_error`: duplicate name, already assigned, other | ✅ | pass |
 
-## 3. Offline: `tests/deploy_validation_test.ts`
+## 3. Offline: `tests/test_deploy.py`
 
 | # | Case | Type | Result |
 |---|------|------|--------|
-| V1 | `normalizeUrl`: lowercase host, trailing `/`, http/https only, no credentials/query/fragment | ✅/❌ | pass |
-| V2 | `validateAssets`: 11 invalid kinds (missing name/domain/upstream, bad URL, `owncertificate: "yes"`, bad host, duplicate name, duplicate URL, …) | ❌ | each reported, valid entries kept |
+| V1 | `normalize_url`: lowercase host, trailing `/`, default ports, http/https only, no credentials/query/fragment | ✅/❌ | pass |
+| V1b | `normalize_url` parity with the WHATWG parser: `_` in host, IDN → punycode, dot segments, empty `?`/`#`, IPv6, `https:host` | ✅ | pass |
+| V2 | `validate_assets`: 11 invalid kinds (missing name/domain/upstream, bad URL, `owncertificate: "yes"`, bad host, duplicate name, duplicate URL, …) | ❌ | each reported, valid entries kept |
 | V3 | `domain` as a comma string or a YAML list | ✅ | pass |
-| V4 | `buildPlan`: create / skip / drift warning / Host update / URL conflict with another asset | ✅/❌ | pass |
+| V4 | `build_plan`: create / skip / drift warning / Host update / URL conflict with another asset | ✅/❌ | pass |
+| V5 | Host header proxy items (add / update) and the exact `newAssetByWizard` payload | ✅ | pass |
 
-## 3b. Offline: `tests/apply_plan_test.ts` (apply plan + certificates.yaml)
+## 3b. Offline: `tests/test_apply_plan.py` (apply plan + certificates.yaml)
 
 | # | Case | Type | Result |
 |---|------|------|--------|
@@ -83,12 +87,26 @@ Legend: ✅ favourable path · ❌ unfavourable path (the expected result is a c
 | P6 | Same domain twice: the second is an error, the rest unaffected | ❌ | pass |
 | P7 | Without the asset list the domain check is skipped; `apply:` not a list | ✅/❌ | pass |
 | P8 | `certificates.yaml`: valid; old format (`apply:` / `urls:`), empty list, duplicate names → ConfigError | ✅/❌ | pass |
+| P9 | Expiry with a 5-digit fraction (expired) and an unreadable expiry date → error | ❌ | pass |
+| P10 | Replaced certificate without a portal name → shown by id | ✅ | pass |
 
-**Offline total: 58/58 pass.**
+## 3c. Offline: `tests/test_commands.py` (each command end to end, mock API)
+
+| # | Case | Type | Result |
+|---|------|------|--------|
+| E1 | `deploy --dry-run` changes nothing | ✅ | pass |
+| E2 | `deploy`: create + Host header, EXISTS, CONFLICT; exactly one publish + enforce | ✅/❌ | pass |
+| E3 | `deploy`: failed mutation that grows the draft → no publish, discard | ❌ | pass |
+| E4 | `apply`: link + publish; rerun → nothing; unknown name → never sent | ✅/❌ | pass |
+| E5 | `upload --no-enforce`: YAML name sent as `certFileName`, key never in clear, no publish | ✅ | pass |
+| E6 | `upload`: duplicate name explained; one unreadable entry does not stop the batch | ❌ | pass |
+| E7 | `enforce --status` read-only; CLI config/usage errors → exit 2 (incl. missing `--env-file`) | ✅/❌ | pass |
+
+**Offline total: 119/119 pass.**
 
 ---
 
-## 4. Live: configuration and usage errors (all scripts)
+## 4. Live: configuration and usage errors (all commands)
 
 | # | Case | Expected | Result |
 |---|------|----------|--------|
@@ -101,7 +119,7 @@ Legend: ✅ favourable path · ❌ unfavourable path (the expected result is a c
 | L-F7 | Invalid upload mode | exit 2 + usage | ✅ |
 | L-F8 | Empty, blank or missing asset names | rejected locally; exit 2 if no valid asset remains | ✅ |
 
-## 5. Live: `deploy-assets-checkpoint-waf-saas.ts`
+## 5. Live: deploy
 
 | # | Case | Expected | Result |
 |---|------|----------|--------|
@@ -114,10 +132,10 @@ Legend: ✅ favourable path · ❌ unfavourable path (the expected result is a c
 | L-D10 | Run with a pre-existing draft | warning; the draft is published with ours | ✅ |
 | L-D5 | URL already owned by another asset | `CONFLICT`, not created, exit 1, no publish | ✅ |
 | L-D7 | Asset name equal to a practice name and to a profile name | accepted by the platform (`validateName` is per object type) | ✅ documented |
-| L-D11 | `newAssetByWizard` / Host header wrapped in `guardedMutation` on the success path | not flagged dirty, published normally | ✅ |
+| L-D11 | `newAssetByWizard` / Host header wrapped in `guarded_mutation` on the success path | not flagged dirty, published normally | ✅ |
 | L-D12 | CPManaged asset after creation | certificate `PENDING_VALIDATION`, `validationRecord: null` (> 1 h); DNS validation is done in the portal, outside these scripts | ✅ documented |
 
-## 6. Live: `enforce-checkpoint-wafsaas.ts`
+## 6. Live: enforce
 
 | # | Case | Expected | Result |
 |---|------|----------|--------|
@@ -127,7 +145,7 @@ Legend: ✅ favourable path · ❌ unfavourable path (the expected result is a c
 | L-E4 | Only published-not-enforced (published through the lib without enforce) | enforce only (no new publish), then 0/0 | ✅ |
 | L-E5 | Draft changes | publish → enforce, then 0/0 | ✅ ~23 s |
 
-## 7. Live: certificate upload + apply (single script, before the split — see section 9 for the split scripts)
+## 7. Live: certificate upload + apply (single command, before the split into upload and apply — see section 9)
 
 | # | Case | Expected | Result |
 |---|------|----------|--------|
@@ -146,7 +164,7 @@ Legend: ✅ favourable path · ❌ unfavourable path (the expected result is a c
 | L-U10 | Force a second real `createSaasCertificate` with the same certificate and name | backend: *"This certificate is already assigned to … No new certificate was added."*; draft untouched | ✅ |
 | L-U11 | A **different** certificate under an existing name | backend: *"Custom object with name 'x' already exist"* → script explains that names must be unique and that renewals need a new name; exit 1 | ✅ |
 
-## 9. Live: split scripts (`upload-certificates-…` + `apply-certificates-…`)
+## 9. Live: upload + apply
 
 Two new BYOC assets (`a.qa`, `b.qa`) and two Let's Encrypt wildcards `*.qa.example.net`: the first one, and a "renewal" with a new key.
 
@@ -173,13 +191,31 @@ Two new BYOC assets (`a.qa`, `b.qa`) and two Let's Encrypt wildcards `*.qa.examp
 | L-C1 | Second client during a publish: `sessionStatus`, `getWafAssets` | not blocked | ✅ |
 | L-C2 | Second client during a publish: `listSaasCertificates` | blocked by "current session is publishing" → waits (2 × 5 s) and succeeds | ✅ |
 
+## 10. Live: `waf-assets` (Python)
+
+Live, against the same tenant, with `waf-assets` (Dec 2026). Test domains `pyqa-*.example.net` and self-signed certificates: one PEM RSA, and one renewal as a **legacy 3DES PFX** with an EC key.
+
+| # | Case | Expected | Result |
+|---|------|----------|--------|
+| L-P1 | `deploy --dry-run` and `apply --dry-run` on the same YAML as the earlier TypeScript scripts | output **identical** (diffed) | ✅ |
+| L-P2 | `deploy`: CPManaged + BYOC with `host`, one invalid entry, one URL owned by another asset | 2 created + Host set, INVALID and CONFLICT reported, one publish + enforce, exit 1 | ✅ |
+| L-P3 | `deploy` rerun; then `host` changed; then rerun | EXISTS, no publish / `HOST` update + publish / EXISTS | ✅ |
+| L-P4 | `upload --no-enforce` (PEM + legacy PFX with password from env), then rerun | both uploaded under their YAML names, then SKIPPED | ✅ |
+| L-P5 | Different certificate uploaded under an existing name | explained "names must be unique" error, draft untouched, exit 1 | ✅ |
+| L-P6 | `apply`: 1 valid entry plus SAN not covering, URL, duplicate domain, non-asset domain | 1 LINK + 4 ERROR; one publish + enforce that also includes the pending upload; rerun → SKIP | ✅ |
+| L-P7 | Renewal: `apply` to the PFX certificate | `LINK … (replaces "pyqa-cert-1")`; TLS with SNI serves the new serial once `READY` | ✅ |
+| L-P8 | `guarded_mutation` + `finish_run` with a link to an unknown `certificateId` | draft grows 0 → 1, run marked dirty, not published, discarded; domain still on its certificate | ✅ |
+| L-P9 | `enforce` with nothing pending; `enforce --status` | "nothing pending", exit 0 | ✅ |
+
+Observed during these runs: `listSaasCertificates` answered HTTP 504 `GATEWAY_TIMEOUT` right after an enforce. The query retries absorbed it. `getDeployment.recordValue` can be an IP list (`a.b.c.d|e.f.g.h`) instead of a CNAME.
+
 ---
 
 ## Findings that changed the code
 
 1. **`linkSaasCertificate` with an unknown `certificateId`** returns a generic back-end error **and** unlinks the domain from its current certificate in the draft. A later publish in the same run would have left the domain without a certificate. Two fixes:
    - `certificate_id` is checked against `listSaasCertificates` first;
-   - `guardedMutation` stops any run where a failed mutation left residue.
+   - `guarded_mutation` stops any run where a failed mutation left residue.
 2. **"current session is publishing"**: some operations are rejected while a publish with the same API key is running. These rejections are now retried, mutations included.
 3. **`validateName`** only checks names among assets.
 4. **`listSaasCertificates`** must be given `region`: with the `domain` filter alone, wildcard certificates are not returned.
