@@ -16,7 +16,7 @@ For the workspace-wide context (stack, shared API patterns, hybrid cert encrypti
 | `upload-certificates-checkpoint-wafsaas.ts` | Uploads BYOC certs from `certificates.yaml` (`createSaasCertificate`, PEM or PFX) under their YAML `name` (= portal name). Never links. `--no-enforce`. |
 | `apply-certificates-checkpoint-wafsaas.ts` | Links certs already on the platform to asset domains from `apply.yaml`, by **portal name** or `certificate_id` — no files/keys needed. Plan LINK / SKIP / ERROR, `--dry-run`, `--no-enforce`. |
 | `enforce-checkpoint-wafsaas.ts` | Standalone helper — publishes the draft if any, enforces if anything is pending. `--status` (read-only), `--force` (enforce even if nothing is reported pending, e.g. *"Certificate issued. Enforce policy to proceed."*). |
-| `python/` | Python port (`waf-assets deploy|upload|apply|enforce`, package `waf_assets`): same YAML, behaviour and messages; certificates via `cryptography` (no openssl). Tests: `cd python && uv run pytest` (offline, `httpx.MockTransport`). **Keep both versions in step** when changing behaviour. |
+| `python/` | Python port (`waf-assets deploy/upload/apply/enforce`, package `waf_assets`): same YAML, behaviour and messages; certificates via `cryptography` (no openssl). Tests: `cd python && uv run pytest` (offline, `httpx.MockTransport`). **Keep both versions in step** when changing behaviour. |
 | `tests/` | `deno test -A tests/` — offline (mock API + throwaway PKI). `TEST-PLAN.md` lists offline and live cases with results. |
 | `assets.yaml` | Asset definitions. See below. |
 | `certificates.yaml` | Certificates to upload. See below. |
