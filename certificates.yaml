@@ -4,7 +4,9 @@ configuration:
 
 # ---------------------------------------------------------------------------
 # certificates: what `upload` creates on the platform (createSaasCertificate).
-#   name    → local identifier, referenced from `apply:`.
+#   name    → free label you choose, ONLY used inside this file to reference
+#             the certificate from `apply:`. It is not sent to the platform
+#             and does not have to match the name shown in the portal.
 #   domain  → an EXISTING asset domain covered by the cert's SAN. The API
 #             requires it, but it does NOT link the cert (that is `apply`).
 #   PEM:    cert_pem (fullchain: leaf + intermediates) + cert_key (no passphrase)
@@ -16,33 +18,37 @@ configuration:
 # ---------------------------------------------------------------------------
 certificates:
   - name: "wildcard-example"
-    domain: "test1.example.com"
+    domain: "app1.example.com"
     cert_pem: "wildcard.example.com_fullchain.pem"
     cert_key: "wildcard.example.com_privkey.pem"
 
   # - name: "wildcard-example-pfx"
-  #   domain: "test3.example.com"
+  #   domain: "app3.example.com"
   #   cert_pfx: "wildcard.example.com.pfx"
-  #   pfx_password_env: "PFX_PASSWORD_WILDCARD"
+  #   pfx_password_env: "PFX_PASSWORD_WILDCARD_EXAMPLE"
 
 # ---------------------------------------------------------------------------
 # apply: which certificate goes on which asset domain (linkSaasCertificate).
-#   certificate    → `name` from `certificates:`. Uploaded in this run, in a
-#                    previous run, or from the portal: it is found on the
-#                    platform by comparing the leaf certificate.
-#   certificate_id → alternative: an explicit certificateId on the platform.
+#   certificate    → `name` from `certificates:` above. The cert may have been
+#                    uploaded in this run, in a previous run or from the
+#                    portal: it is found on the platform by comparing the
+#                    leaf certificate (the local file is needed, it is not
+#                    uploaded again).
+#   certificate_id → alternative for a cert already on the platform when you
+#                    do not have its file: its certificateId (UUID). It must
+#                    be a BYOC cert whose SAN covers the domain.
 # ---------------------------------------------------------------------------
 apply:
-  - domain: "test1.example.com"
+  - domain: "app1.example.com"
     certificate: "wildcard-example"
-  - domain: "test2.example.com"
+  - domain: "app2.example.com"
     certificate: "wildcard-example"
-  # - domain: "test5.example.com"
-  #   certificate_id: "d8d12fc4-644d-0531-b068-9bad0a4fdf35"
+  # - domain: "app5.example.com"
+  #   certificate_id: "00000000-0000-0000-0000-000000000000"
 
 # Legacy format (still accepted, converted to certificates: + apply:):
 # urls:
-#   - url: "https://test1.example.com"
-#     domain: "test1.example.com"
+#   - url: "https://app1.example.com"
+#     domain: "app1.example.com"
 #     cert_pem: "example.com_fullchain.pem"
 #     cert_key: "example.com_privkey.pem"
