@@ -71,7 +71,7 @@ configuration:
   region: "<region>"
 
 certificates:                      # `upload`
-  - name: "<local_id>"
+  - name: "<certificate_name>"     # shown in the portal; must be UNIQUE on the platform"
     domain: "<existing_asset_domain>"  # required by createSaasCertificate; does NOT link
     cert_pem: "<fullchain_pem>"        # PEM pair...
     cert_key: "<privkey_pem>"          # (NO passphrase)
@@ -80,7 +80,7 @@ certificates:                      # `upload`
 
 apply:                             # `apply`
   - domain: "<asset_domain>"
-    certificate: "<local_id>"        # or certificate_id: "<uuid>"
+    certificate: "<certificate_name>"  # or certificate_id: "<uuid>"
 ```
 
 Legacy `urls:` (url/domain/cert_pem/cert_key) is still accepted and converted; entries with the same PEM files are uploaded once and linked to every domain.
@@ -109,7 +109,7 @@ Legacy `urls:` (url/domain/cert_pem/cert_key) is still accepted and converted; e
 - **PFX**: the portal converts it to PEM in the browser; the API payload is the same. The script uses the `openssl` CLI (password via env var, `-legacy` retry).
 - **Hybrid AES-CBC + RSA-OAEP** — see `encryptPrivateKey`. IV base64 is concatenated at the **start** of the ciphertext base64. The portal's PEM form encrypts the key file as a `data:` URL, its PFX form the raw PEM key (what the script does); the backend accepts both.
 - **`sensitiveFieldName: "nexusCertificate"`** binds the `getPublicKey` key to the right secret type.
-- **`createSaasCertificate.domain`** is mandatory but does not link. File names follow the portal: `<basename>_DD-Mon-YYYY_HH:MM:SS` (PFX: same name for cert and key).
+- **`createSaasCertificate.domain`** is mandatory but does not link. The YAML `name` is sent as `certFileName` and `keyFileName`, so it is the name shown in the portal (the portal itself uses `<file>_DD-Mon-YYYY_HH:MM:SS`; we deliberately use the plain name). **Names are unique on the platform**: a different cert with an existing name → *"Custom object with name '…' already exist"* (mapped to an actionable message by `explainCreateError`). Renewals need a new name.
 - **Idempotent upload**: before creating, `listSaasCertificates(domain)` + `getFile` look for an identical leaf; if found the upload is skipped and its id reused.
 - **Apply by name** finds the cert on the platform by leaf comparison, so it works for certs uploaded in another run or from the portal.
 - **Publish is awaited via the `PublishPolicy` task** (as the portal does), not `getUnenforcedPublishedSessions`; enforcing before that task finishes enforces the old state ("Certificate issued. Enforce policy to proceed").
@@ -117,7 +117,7 @@ Legacy `urls:` (url/domain/cert_pem/cert_key) is still accepted and converted; e
 - **Token**: handled by `lib/waf-api.ts` (renewal 2 min before the 30-min expiry, one retry on 401).
 - **`certificate_id` in `apply:` is verified** against `listSaasCertificates(domain, region)` before linking: an unknown id makes `linkSaasCertificate` fail with "This is embarrassing…" **and unlink the domain from its current cert in the draft** (observed Dec 2026). `guardedMutation` is the safety net for any such residue: the run does not publish and discards its draft when no foreign changes were there.
 - **`listSaasCertificates` filters**: always pass `region`; the `domain` filter alone returns nothing for wildcard certs.
-- **Backend behaviour observed in tests (Dec 2026)**: accepts self-signed certs; accepts a `domain` in `createSaasCertificate` that is not an asset; de-duplicates (creating an already-uploaded cert returns the existing id); expired cert → opaque "failed-add-sensitive-field / This is embarrassing"; unknown `certificateId` in link → "internal-server-error"; link to a non-asset domain → `domain-not-found`. `listSaasCertificates.domains` is the reliable way to see what is linked where (`getDeployment.certificateFingerprint` is not a plain hash of the cert).
+- **Backend behaviour observed in tests (Dec 2026)**: accepts self-signed certs; accepts a `domain` in `createSaasCertificate` that is not an asset; refuses a second upload of a cert already assigned to a domain (*"This certificate is already assigned to … No new certificate was added."*, draft untouched); expired cert → opaque "failed-add-sensitive-field / This is embarrassing"; unknown `certificateId` in link → "internal-server-error"; link to a non-asset domain → `domain-not-found`. `listSaasCertificates.domains` is the reliable way to see what is linked where (`getDeployment.certificateFingerprint` is not a plain hash of the cert).
 - **Re-runs are idempotent**: upload skipped when the leaf is already there; apply skipped when already linked; nothing changed → no publish/enforce.
 - A failure in one cert/link does NOT abort the batch.
 
