@@ -173,6 +173,26 @@ Two new BYOC assets (`a.qa`, `b.qa`) and two Let's Encrypt wildcards `*.qa.examp
 | L-C1 | Second client during a publish: `sessionStatus`, `getWafAssets` | not blocked | ✅ |
 | L-C2 | Second client during a publish: `listSaasCertificates` | blocked by "current session is publishing" → waits (2 × 5 s) and succeeds | ✅ |
 
+## 10. Python port (`python/`)
+
+Offline: `cd python && uv run pytest` — 119 tests. They mirror sections 1–3b, plus end-to-end runs of each command against a mock API and parity cases for `normalize_url`, which the Deno WHATWG parser gives the same outputs for.
+
+Live, against the same tenant, with `waf-assets` (Dec 2026). Test domains `pyqa-*.example.net` and self-signed certificates: one PEM RSA, and one renewal as a **legacy 3DES PFX** with an EC key.
+
+| # | Case | Expected | Result |
+|---|------|----------|--------|
+| L-P1 | `deploy --dry-run` and `apply --dry-run` on the same YAML as the Deno scripts | output **identical** to the Deno version (diffed) | ✅ |
+| L-P2 | `deploy`: CPManaged + BYOC with `host`, one invalid entry, one URL owned by another asset | 2 created + Host set, INVALID and CONFLICT reported, one publish + enforce, exit 1 | ✅ |
+| L-P3 | `deploy` rerun; then `host` changed; then rerun | EXISTS, no publish / `HOST` update + publish / EXISTS | ✅ |
+| L-P4 | `upload --no-enforce` (PEM + legacy PFX with password from env), then rerun | both uploaded under their YAML names, then SKIPPED | ✅ |
+| L-P5 | Different certificate uploaded under an existing name | explained "names must be unique" error, draft untouched, exit 1 | ✅ |
+| L-P6 | `apply`: 1 valid entry plus SAN not covering, URL, duplicate domain, non-asset domain | 1 LINK + 4 ERROR; one publish + enforce that also includes the pending upload; rerun → SKIP | ✅ |
+| L-P7 | Renewal: `apply` to the PFX certificate | `LINK … (replaces "pyqa-cert-1")`; TLS with SNI serves the new serial once `READY` | ✅ |
+| L-P8 | `guarded_mutation` + `finish_run` with a link to an unknown `certificateId` | draft grows 0 → 1, run marked dirty, not published, discarded; domain still on its certificate | ✅ |
+| L-P9 | `enforce` with nothing pending; `enforce --status` | "nothing pending", exit 0 | ✅ |
+
+Observed during these runs: `listSaasCertificates` answered HTTP 504 `GATEWAY_TIMEOUT` right after an enforce. The query retries absorbed it. `getDeployment.recordValue` can be an IP list (`a.b.c.d|e.f.g.h`) instead of a CNAME.
+
 ---
 
 ## Findings that changed the code

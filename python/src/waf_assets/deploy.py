@@ -18,6 +18,7 @@ Exit code: 0 all OK, 1 at least one asset / publish / enforce failed,
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -166,7 +167,7 @@ def validate_assets(raw: Any) -> tuple[list[DesiredAsset], list[str]]:
         urls: list[str] = []
         for r in raw_urls:
             if not isinstance(r, str):
-                errs.append(f"domain entry {r!r} is not a string")
+                errs.append(f"domain entry {json.dumps(r, default=str)} is not a string")
                 continue
             try:
                 urls.append(normalize_url(r, "domain"))
@@ -176,7 +177,7 @@ def validate_assets(raw: Any) -> tuple[list[DesiredAsset], list[str]]:
 
         own = entry.get("owncertificate")
         if not isinstance(own, bool):
-            errs.append(f"owncertificate must be true (BYOC) or false (CPManaged), got {own!r}")
+            errs.append(f"owncertificate must be true (BYOC) or false (CPManaged), got {json.dumps(own, default=str)}")
 
         upstream = ""
         up = entry.get("upstream")
