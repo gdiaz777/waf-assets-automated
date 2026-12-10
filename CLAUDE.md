@@ -11,7 +11,7 @@ For the workspace-wide context (stack, shared API patterns, hybrid cert encrypti
 | File | Purpose |
 |------|---------|
 | `deploy-assets-checkpoint-waf-saas.ts` | Creates each asset in `assets.yaml`. Picks BYOC or CPManaged from the `owncertificate` flag. Pre-flights `validateName`. Single publish+enforce at end of batch. |
-| `upload-certificate-checkpoint-wafsaas.ts` | Uploads BYOC certs from `certificates.yaml`. Hybrid AES-CBC + RSA-OAEP encryption of the private key. `createSaasCertificate` → `linkSaasCertificate`. Single publish+enforce at end. |
+| `upload-certificate-checkpoint-wafsaas.ts` | BYOC certs from `certificates.yaml`. Modes `upload` (`createSaasCertificate`, PEM or PFX), `apply` (`linkSaasCertificate`, incl. reusing existing certs) and `all` (default). Hybrid AES-CBC + RSA-OAEP encryption of the private key. Single publish+enforce at end, `--no-enforce` to defer. |
 | `enforce-checkpoint-wafsaas.ts` | Standalone helper — `asyncPublishChanges` + `enforcePolicy` + `waitForTask`. Use when the portal shows *"Certificate issued. Enforce policy to proceed."* or to apply any leftover pending session. |
 | `assets.yaml` | Asset definitions. See below. |
 | `certificates.yaml` | Certificate definitions. See below. |
@@ -66,14 +66,20 @@ configuration:
   profile: "<profile_name>"
   region: "<region>"
 
-urls:
-  - url: "<https_url>"             # informational, used for the log line
-    domain: "<domain>"             # the domain the cert is linked to
-    cert_pem: "<fullchain_pem>"    # path to the leaf + intermediates PEM
-    cert_key: "<privkey_pem>"      # path to the private key (NO passphrase)
+certificates:                      # `upload`
+  - name: "<local_id>"
+    domain: "<existing_asset_domain>"  # required by createSaasCertificate; does NOT link
+    cert_pem: "<fullchain_pem>"        # PEM pair...
+    cert_key: "<privkey_pem>"          # (NO passphrase)
+    # cert_pfx: "<pfx>"                # ...or PFX
+    # pfx_password_env: "<ENV_VAR>"
+
+apply:                             # `apply`
+  - domain: "<asset_domain>"
+    certificate: "<local_id>"        # or certificate_id: "<uuid>"
 ```
 
-The private key MUST be unencrypted before the script reads it; the certificate MUST be the full chain. A wildcard / SAN cert created once can be linked to multiple domains by reusing the same `cert_pem` / `cert_key` across entries — `createSaasCertificate` mints a new object each time and the link is per-domain.
+Legacy `urls:` (url/domain/cert_pem/cert_key) is still accepted and converted; entries with the same PEM files are uploaded once and linked to every domain.
 
 ---
 
@@ -93,11 +99,19 @@ The private key MUST be unencrypted before the script reads it; the certificate 
 
 ### `upload-certificate-checkpoint-wafsaas.ts`
 
-- **Hybrid AES-CBC + RSA-OAEP** encryption — see [`encryptPrivateKey`](upload-certificate-checkpoint-wafsaas.ts). IV is concatenated at the **start** of the ciphertext (backend convention), not sent as a separate field.
-- **`sensitiveFieldName: "nexusCertificate"`** is what binds the public key from `getPublicKey` to the right backend secret type. Do not change unless uploading a different secret kind.
-- **`createSaasCertificate`** mints a first-class cert object; the cert file name uses the portal format `fullchain.pem_DD-Mon-YYYY_HH:MM:SS` for display.
-- **`linkSaasCertificate(domain, certificateId)`** is the second step — one cert can be linked to many domains by issuing this call multiple times with the same `certificateId`.
-- A failure in one cert does NOT abort the batch — the loop logs and moves on. The publish/enforce at the end captures everything that did succeed.
+- **Flow verified against portal HARs (Dec 2026)**, PEM and PFX: `getPublicKey` → `createSaasCertificate` → `linkSaasCertificate` (domain A) → reuse: `listSaasCertificates(domain B)` → `linkSaasCertificate` (domain B) → `asyncPublishChanges` → `getTask` until `Succeeded` → `enforcePolicy`. One publish+enforce covers all links.
+- **PFX**: the portal converts it to PEM in the browser; the API payload is the same. The script uses the `openssl` CLI (password via env var, `-legacy` retry).
+- **Hybrid AES-CBC + RSA-OAEP** — see `encryptPrivateKey`. IV base64 is concatenated at the **start** of the ciphertext base64. The portal's PEM form encrypts the key file as a `data:` URL, its PFX form the raw PEM key (what the script does); the backend accepts both.
+- **`sensitiveFieldName: "nexusCertificate"`** binds the `getPublicKey` key to the right secret type.
+- **`createSaasCertificate.domain`** is mandatory but does not link. File names follow the portal: `<basename>_DD-Mon-YYYY_HH:MM:SS` (PFX: same name for cert and key).
+- **Idempotent upload**: before creating, `listSaasCertificates(domain)` + `getFile` look for an identical leaf; if found the upload is skipped and its id reused.
+- **Apply by name** finds the cert on the platform by leaf comparison, so it works for certs uploaded in another run or from the portal.
+- **Publish is awaited via the `PublishPolicy` task** (as the portal does), not `getUnenforcedPublishedSessions`; enforcing before that task finishes enforces the old state ("Certificate issued. Enforce policy to proceed").
+- **Local validation + normalisation before any API call** (`prepareMaterial`, `certCovers`, openssl CLI): leaf = cert matching the key, chain rebuilt by subject/issuer (wrong order OK, unrelated certs dropped), validity dates, SAN covers the domain (wildcard = one label). Output canonical: LF, key in PKCS#8. Self-signed / leaf-only / < 30 days / reordered are warnings. Tested with RSA + ECDSA (LE), PKCS#1, `EC PARAMETERS`+`EC PRIVATE KEY`, CRLF, reversed chain, legacy and password-less PFX.
+- **Token**: the JWT lasts 30 min (`expiresIn: 1800`). `gql()` renews it 2 min before expiry and retries once on 401.
+- **Backend behaviour observed in tests (Dec 2026)**: accepts self-signed certs; accepts a `domain` in `createSaasCertificate` that is not an asset; de-duplicates (creating an already-uploaded cert returns the existing id); expired cert → opaque "failed-add-sensitive-field / This is embarrassing"; unknown `certificateId` in link → "internal-server-error"; link to a non-asset domain → `domain-not-found`. `listSaasCertificates.domains` is the reliable way to see what is linked where (`getDeployment.certificateFingerprint` is not a plain hash of the cert).
+- **Re-runs are idempotent**: upload skipped when the leaf is already there; apply skipped when already linked; nothing changed → no publish/enforce.
+- A failure in one cert/link does NOT abort the batch.
 
 ### `enforce-checkpoint-wafsaas.ts`
 
