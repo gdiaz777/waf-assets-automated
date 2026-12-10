@@ -1,63 +1,30 @@
 // ============================================================================
-// upload-certificate-checkpoint-wafsaas.ts
+// lib/certs.ts
 // ----------------------------------------------------------------------------
-// Manages BYOC SSL/TLS certificates in Check Point CloudGuard WAF SaaS /
-// Infinity Next. Two independent operations, selectable from the CLI:
+// Certificate code shared by upload-certificates-… and apply-certificates-…:
 //
-//   upload  → creates certificate objects (createSaasCertificate) from the
-//             `certificates:` section of certificates.yaml. PEM or PFX.
-//             Does NOT link them to any asset.
-//   apply   → links certificates to asset domains (linkSaasCertificate) from
-//             the `apply:` section. Works with certificates uploaded in the
-//             same run, in a previous run, or from the portal ("reuse an
-//             existing certificate").
-//   all     → upload, then apply (default).
+//   - Local material: load PEM/PFX, validate and normalise (openssl CLI).
+//   - Hybrid AES-CBC + RSA-OAEP encryption of the private key.
+//   - Certificate API calls (createSaasCertificate, linkSaasCertificate,
+//     listSaasCertificates, getFile, getPublicKey).
+//   - planApply(): pure function that turns apply.yaml entries + the
+//     certificates on the platform into link / skip / error actions.
 //
-// Usage:
-//   dotenvx run -- deno run -A upload-certificate-checkpoint-wafsaas.ts [upload|apply|all] [--no-enforce]
-//
-// Enforcement: publish + enforce runs ONCE at the end of the run, only if
-// something changed. --no-enforce skips it, so several runs (e.g. upload
-// now, apply later) can be grouped under a single enforce — run
-// enforce-checkpoint-wafsaas.ts afterwards.
-//
-// Flow verified against portal HAR captures (Dec 2026), PEM and PFX:
-//   getPublicKey → createSaasCertificate → linkSaasCertificate (domain A)
-//   → [reuse] listSaasCertificates(domain B) → linkSaasCertificate (domain B)
-//   → asyncPublishChanges → getTask(publish) until Succeeded → enforcePolicy
-// For PFX the portal converts to PEM in the browser; the API payload is the
-// same as for PEM. This script does the conversion with the openssl CLI.
-//
-// Security model: the private key NEVER travels in clear. It is encrypted
-// locally with AES-CBC; the AES key is encrypted with the RSA-OAEP public
-// key the backend hands out (hybrid encryption).
+// A certificate's NAME on the platform (certificateFileName, the name shown
+// in the portal) is unique: the backend refuses a second certificate with an
+// existing name. Upload sets it from the YAML `name`; apply looks it up.
 // ============================================================================
 
 import { encode as encodeBase64 } from "https://deno.land/std@0.208.0/encoding/base64.ts";
-import {
-    ConfigError,
-    credentialsFromEnv,
-    loadYamlFile,
-    Logger,
-    readProfileConfig,
-    runLogPath,
-    WafClient,
-} from "./lib/waf-api.ts";
-
-// Run state, set in main().
-let client: WafClient;                   // Shared API client (token renewal, retries, errors).
-let LOG: Logger = new Logger();           // Console + run log file.
-let REGION: string | null = null;        // Profile's REAL region (from the API, not the YAML).
-let PROFILE_PID: string | null = null;   // Profile UUID.
-let FAILURES = 0;                        // Items that failed; drives the exit code.
+import { WafClient } from "./waf-api.ts";
 
 // ----------------------------------------------------------------------------
 // Types
 // ----------------------------------------------------------------------------
 
-// Entry of the `certificates:` section.
-interface CertificateEntry {
-    name: string;              // Local identifier, referenced from `apply:`.
+// Entry of `certificates:` in certificates.yaml.
+export interface CertificateEntry {
+    name: string;              // Name shown in the portal. Unique on the platform.
     domain: string;            // Existing asset domain covered by the cert (required by createSaasCertificate).
     cert_pem?: string;         // PEM: fullchain (leaf + intermediates).
     cert_key?: string;         // PEM: private key without passphrase.
@@ -65,26 +32,19 @@ interface CertificateEntry {
     pfx_password_env?: string; // Env var holding the PFX password (keeps it out of the YAML).
 }
 
-// Entry of the `apply:` section.
-interface ApplyEntry {
-    domain: string;            // Asset domain to link.
-    certificate?: string;      // `name` of an entry in `certificates:`.
-    certificate_id?: string;   // Or an explicit certificateId already on the platform.
-}
-
 // Certificate material loaded from disk, normalised to PEM.
-interface LoadedCert {
+export interface LoadedCert {
     fullchain: string;    // Leaf + intermediates, PEM.
     leaf: string;         // Leaf only, normalised (used to find it on the platform).
     key: string;          // Private key, PEM.
-    certFileName: string; // Names shown in the portal (same convention as the UI).
+    certFileName: string; // Name shown in the portal (= entry.name).
     keyFileName: string;
     info: CertInfo;       // Parsed leaf.
     warnings: string[];   // Non-blocking findings of the local validation.
 }
 
 // Parsed leaf certificate.
-interface CertInfo {
+export interface CertInfo {
     subject: string;
     issuer: string;
     notBefore: Date;
@@ -92,23 +52,15 @@ interface CertInfo {
     names: string[];      // SAN DNS names (CN if there is no SAN), lower case.
 }
 
-// ----------------------------------------------------------------------------
-// Logging / API shims
-// ----------------------------------------------------------------------------
-
-async function log(line: string) {
-    LOG.info(line);
-}
-
-async function fail(line: string) {
-    FAILURES++;
-    LOG.error(line);
-}
-
-// Per-item API calls: errors are logged and returned as null so one failing
-// certificate does not stop the batch.
-function gql(operationName: string, query: string, variables: Record<string, unknown> = {}): Promise<any> {
-    return client.tryGql(operationName, query, variables);
+// A certificate as returned by listSaasCertificates.
+export interface PlatformCert {
+    certificateId: string;
+    certificateType: string;          // "BYOC" | "CPManaged"
+    certificateFileName?: string | null; // Name shown in the portal.
+    domains?: string[];               // Domains it is linked to.
+    SAN?: string[];
+    certificateFile?: { id: string; name?: string } | null;
+    certificates?: { region: string; status: string; expirationDate?: string | null }[];
 }
 
 // ----------------------------------------------------------------------------
@@ -118,18 +70,14 @@ function gql(operationName: string, query: string, variables: Record<string, unk
 const PEM_CERT_RE = /-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/g;
 const PEM_KEY_RE = /-----BEGIN (?:RSA |EC |ENCRYPTED )?PRIVATE KEY-----[\s\S]+?-----END (?:RSA |EC |ENCRYPTED )?PRIVATE KEY-----/;
 
-function pemCerts(text: string): string[] {
+export function pemCerts(text: string): string[] {
     return text.match(PEM_CERT_RE) ?? [];
 }
 
 // Base64 body of a PEM block without headers or whitespace — stable key to
 // compare a local cert with the copy stored on the platform.
-function pemBody(pem: string): string {
+export function pemBody(pem: string): string {
     return pem.replace(/-----(BEGIN|END) [A-Z ]+-----/g, "").replace(/\s+/g, "");
-}
-
-function basename(path: string): string {
-    return path.split(/[\\/]/).pop() ?? path;
 }
 
 // Runs the openssl CLI. `input` goes through stdin, so key material never
@@ -184,7 +132,7 @@ async function publicKeyOf(pem: string, isKey: boolean): Promise<string> {
 
 // True if one of the certificate names covers `domain` (exact, or a
 // wildcard matching exactly one label, as TLS clients do).
-function certCovers(names: string[], domain: string): boolean {
+export function certCovers(names: string[], domain: string): boolean {
     const d = domain.toLowerCase().replace(/\.$/, "");
     return names.some((n) => {
         if (n === d) return true;
@@ -275,7 +223,7 @@ async function readPfx(path: string, password: string) {
 // Loads one `certificates:` entry from disk, normalised to PEM.
 // The certificate is shown in the portal under `entry.name` (sent as
 // certFileName/keyFileName), so the YAML name is also the display name.
-async function loadCertificate(entry: CertificateEntry): Promise<LoadedCert> {
+export async function loadCertificate(entry: CertificateEntry): Promise<LoadedCert> {
     const name = String(entry.name ?? "").trim();
     if (!name) throw new Error("certificate entry without `name` (it is the name shown in the portal)");
     if (entry.cert_pfx) {
@@ -303,13 +251,13 @@ async function loadCertificate(entry: CertificateEntry): Promise<LoadedCert> {
 }
 
 // ----------------------------------------------------------------------------
-// Certificate API
+// Encryption + certificate API
 // ----------------------------------------------------------------------------
 
 // RSA public key used to encrypt the local AES key. sensitiveFieldName
 // "nexusCertificate" identifies the kind of secret being uploaded.
-async function getEncryptionPublicKey(profileId: string, region: string) {
-    const data = await gql(
+export async function getEncryptionPublicKey(client: WafClient, profileId: string, region: string): Promise<string | null> {
+    const data = await client.tryGql(
         "PublicKey",
         "query PublicKey($sensitiveFieldName: String!, $profileId: ID!, $region: String!) {\n  getPublicKey(\n    sensitiveFieldName: $sensitiveFieldName\n    profileId: $profileId\n    region: $region\n  )\n}\n",
         { sensitiveFieldName: "nexusCertificate", profileId, region },
@@ -325,7 +273,7 @@ async function getEncryptionPublicKey(profileId: string, region: string) {
 // Note: from the PEM upload form the portal encrypts the key file as a
 // data: URL; from the PFX form it encrypts the raw PEM key, like here. The
 // backend accepts both.
-const encryptPrivateKey = async (privateKey: string, publicKeyPem: string) => {
+export const encryptPrivateKey = async (privateKey: string, publicKeyPem: string) => {
     try {
         const aesKey = crypto.getRandomValues(new Uint8Array(32));
         const iv = crypto.getRandomValues(new Uint8Array(16));
@@ -363,11 +311,11 @@ const encryptPrivateKey = async (privateKey: string, publicKeyPem: string) => {
 };
 
 // Turns the backend messages seen in tests into actionable ones.
-function explainCreateError(name: string, message: string): string {
+export function explainCreateError(name: string, message: string): string {
     if (/already exist/i.test(message)) {
         return `the name "${name}" is already used by another certificate on the platform. ` +
             `Certificate names must be unique: when renewing, give the new certificate a new name ` +
-            `(e.g. "${name}-2027") and point apply: to it. (${message})`;
+            `(e.g. "${name}-2027") and point apply.yaml to it. (${message})`;
     }
     if (/already assigned/i.test(message)) {
         return `this exact certificate is already on the platform (${message})`;
@@ -378,7 +326,9 @@ function explainCreateError(name: string, message: string): string {
 // Creates a BYOC certificate object. `domain` is mandatory in the input but
 // does NOT link the certificate: the portal always calls linkSaasCertificate
 // afterwards. Returns the certificateId.
-async function createSaasCertificate(
+// Throws WafApiError with the backend message on failure.
+export async function createSaasCertificate(
+    client: WafClient,
     profileId: string,
     region: string,
     domain: string,
@@ -410,8 +360,9 @@ async function createSaasCertificate(
 
 // Links an existing certificate to a domain. Same call for a freshly
 // uploaded cert and for reusing one already on the platform.
-async function linkSaasCertificate(domain: string, certificateId: string): Promise<boolean> {
-    const data = await gql(
+// Throws WafApiError with the backend message on failure.
+export async function linkSaasCertificate(client: WafClient, domain: string, certificateId: string): Promise<boolean> {
+    const data = await client.gql(
         "linkSaasCertificate",
         "mutation linkSaasCertificate($domain: String!, $certificateId: ID!) {\n  linkSaasCertificate(domain: $domain, certificateId: $certificateId)\n}\n",
         { domain, certificateId },
@@ -422,8 +373,8 @@ async function linkSaasCertificate(domain: string, certificateId: string): Promi
 // BYOC certificates that can be used for `domain` (the backend matches it
 // against each cert's SAN, wildcards included). This is what the portal's
 // "use an existing certificate" dropdown lists.
-async function listSaasCertificates(domain: string, region: string): Promise<any[]> {
-    const data = await gql(
+export async function listSaasCertificates(client: WafClient, domain: string, region: string): Promise<PlatformCert[]> {
+    const data = await client.gql(
         "listSaasCertificates",
         "query listSaasCertificates($filters: CertificateFilter, $paging: Paging) {\n  listSaasCertificates(filters: $filters, paging: $paging) {\n    certificateId\n    domains\n    certificateType\n    isWildcard\n    nickname\n    SAN\n    certificateFileName\n    certificateFile {\n      id\n      name\n    }\n    createdAt\n    updatedAt\n    certificates {\n      region\n      status\n      expirationDate\n    }\n  }\n}\n",
         { filters: { certificateType: "BYOC", domain, region }, paging: { offset: 0, limit: 50 } },
@@ -432,8 +383,8 @@ async function listSaasCertificates(domain: string, region: string): Promise<any
 }
 
 // Certificate file stored on the platform (data: URL with the fullchain PEM).
-async function getFilePem(fileId: string): Promise<string | null> {
-    const data = await gql(
+async function getFilePem(client: WafClient, fileId: string): Promise<string | null> {
+    const data = await client.tryGql(
         "file",
         "query file($getFileId: ID!) {\n  getFile(id: $getFileId) {\n    name\n    data\n    createDate\n  }\n}\n",
         { getFileId: fileId },
@@ -450,278 +401,115 @@ async function getFilePem(fileId: string): Promise<string | null> {
 
 // Looks for a certificate already on the platform whose leaf is identical to
 // `leaf`, among those usable for `domain`. Returns its certificateId or null.
-async function findUploadedCertificate(domain: string, leaf: string): Promise<string | null> {
-    const candidates = await listSaasCertificates(domain, REGION!);
+export async function findUploadedCertificate(client: WafClient, region: string, domain: string, leaf: string): Promise<string | null> {
+    const candidates = await listSaasCertificates(client, domain, region);
     for (const c of candidates) {
         const fileId = c?.certificateFile?.id;
         if (!fileId) continue;
-        const pem = await getFilePem(fileId);
+        const pem = await getFilePem(client, fileId);
         const first = pem ? pemCerts(pem)[0] : undefined;
         if (first && pemBody(first) === leaf) return c.certificateId;
     }
     return null;
 }
 
-// ----------------------------------------------------------------------------
-// Operations
-// ----------------------------------------------------------------------------
-
-// Uploads every entry of `certificates:`. If the same leaf certificate is
-// already on the platform it is not uploaded again (idempotent re-runs).
-// Returns name → certificateId for the entries that are available, plus
-// whether anything was created.
-async function uploadCertificates(entries: CertificateEntry[]) {
-    const ids = new Map<string, string>();
-    let changed = false;
-
-    for (const entry of entries) {
-        console.log(`--------- upload "${entry.name}" started ---------`);
-        let cert: LoadedCert;
-        try {
-            cert = await loadCertificate(entry);
-        } catch (error) {
-            await fail(`UPLOAD FAILED ${entry.name}: ${(error as Error).message}`);
-            continue;
-        }
-        for (const w of cert.warnings) await log(`WARNING ${entry.name}: ${w}`);
-        if (!certCovers(cert.info.names, entry.domain)) {
-            await fail(`UPLOAD FAILED ${entry.name}: domain ${entry.domain} is not covered by the certificate (${cert.info.names.join(", ")})`);
-            continue;
-        }
-
-        const existing = await findUploadedCertificate(entry.domain, cert.leaf);
-        if (existing) {
-            ids.set(entry.name, existing);
-            await log(`UPLOAD SKIPPED ${entry.name}: already on the platform as ${existing}`);
-            continue;
-        }
-
-        const publicKey = await getEncryptionPublicKey(PROFILE_PID!, REGION!);
-        if (!publicKey) {
-            await fail(`UPLOAD FAILED ${entry.name}: no public key`);
-            continue;
-        }
-        const encrypted = await encryptPrivateKey(cert.key, publicKey);
-        if (!encrypted.encryptedData || !encrypted.encryptedKey) {
-            await fail(`UPLOAD FAILED ${entry.name}: encryption error`);
-            continue;
-        }
-
-        let certificateId: string | null = null;
-        try {
-            certificateId = await client.guardedMutation(`createSaasCertificate ${entry.name}`, () =>
-                createSaasCertificate(
-                    PROFILE_PID!,
-                    REGION!,
-                    entry.domain,
-                    encrypted.encryptedData,
-                    encrypted.encryptedKey,
-                    cert,
-                ));
-        } catch (error) {
-            await fail(`UPLOAD FAILED ${entry.name}: ${explainCreateError(entry.name, (error as Error).message)}`);
-            continue;
-        }
-        if (!certificateId) {
-            await fail(`UPLOAD FAILED ${entry.name}: createSaasCertificate returned no certificateId`);
-            continue;
-        }
-        ids.set(entry.name, certificateId);
-        changed = true;
-        await log(`UPLOAD OK ${entry.name} → certificateId ${certificateId}`);
+// Every certificate (BYOC and CPManaged) of the region, paginated.
+export async function listAllCertificates(client: WafClient, region: string): Promise<PlatformCert[]> {
+    const pageSize = 100;
+    const all: PlatformCert[] = [];
+    for (let offset = 0; ; offset += pageSize) {
+        const data = await client.gql(
+            "listSaasCertificates",
+            "query listSaasCertificates($filters: CertificateFilter, $paging: Paging) {\n  listSaasCertificates(filters: $filters, paging: $paging) {\n    certificateId\n    certificateType\n    certificateFileName\n    domains\n    SAN\n    certificates {\n      region\n      status\n      expirationDate\n    }\n  }\n}\n",
+            { filters: { region }, paging: { offset, limit: pageSize } },
+        );
+        const page: PlatformCert[] = data?.listSaasCertificates ?? [];
+        all.push(...page);
+        if (page.length < pageSize) return all;
     }
-    return { ids, changed };
-}
-
-// Resolves the certificateId of an `apply:` entry:
-//   - certificate_id → must be a BYOC certificate on the platform usable for
-//                      the domain (never sent blind: an unknown id unlinks
-//                      the domain in the draft, see guardedMutation).
-//   - certificate    → id from this run's upload, or else search the platform
-//                      for the leaf of that `certificates:` entry among the
-//                      certs usable for the target domain.
-async function resolveCertificateId(
-    item: ApplyEntry,
-    byName: Map<string, CertificateEntry>,
-    uploaded: Map<string, string>,
-): Promise<string | null> {
-    if (item.certificate_id) {
-        const usable = await listSaasCertificates(item.domain, REGION!);
-        if (!usable.some((c) => c.certificateId === item.certificate_id)) {
-            throw new Error(`certificate_id ${item.certificate_id} is not a BYOC certificate on the platform that covers ${item.domain}`);
-        }
-        return item.certificate_id;
-    }
-    if (!item.certificate) throw new Error("entry has neither certificate nor certificate_id");
-
-    const entry = byName.get(item.certificate);
-    if (!entry) throw new Error(`certificate "${item.certificate}" is not defined in certificates:`);
-    const cert = await loadCertificate(entry);
-    if (!certCovers(cert.info.names, item.domain)) {
-        throw new Error(`certificate "${item.certificate}" does not cover ${item.domain} (${cert.info.names.join(", ")})`);
-    }
-    // Uploaded in this run (cached id) or already on the platform.
-    if (uploaded.has(item.certificate)) return uploaded.get(item.certificate)!;
-    const id = await findUploadedCertificate(item.domain, cert.leaf);
-    if (id) uploaded.set(item.certificate, id); // cache for the next domains
-    return id;
-}
-
-// Links certificates to domains according to `apply:`.
-async function applyCertificates(
-    items: ApplyEntry[],
-    byName: Map<string, CertificateEntry>,
-    uploaded: Map<string, string>,
-) {
-    let changed = false;
-    for (const item of items) {
-        const label = item.certificate ?? item.certificate_id ?? "?";
-        console.log(`--------- apply ${label} → ${item.domain} started ---------`);
-        let certificateId: string | null = null;
-        try {
-            certificateId = await resolveCertificateId(item, byName, uploaded);
-        } catch (error) {
-            await fail(`APPLY FAILED ${item.domain}: ${(error as Error).message}`);
-            continue;
-        }
-        if (!certificateId) {
-            await fail(`APPLY FAILED ${item.domain}: certificate "${label}" not found on the platform for this domain (not uploaded, or its SAN does not cover the domain)`);
-            continue;
-        }
-        // Already linked → nothing to do (keeps re-runs from triggering a
-        // needless publish + enforce).
-        const current = await listSaasCertificates(item.domain, REGION!);
-        if (current.some((c) => c.certificateId === certificateId && (c.domains ?? []).includes(item.domain.toLowerCase()))) {
-            await log(`APPLY SKIPPED ${item.domain}: already linked to ${label} (${certificateId})`);
-            continue;
-        }
-        if (await client.guardedMutation(`linkSaasCertificate ${item.domain}`, () => linkSaasCertificate(item.domain, certificateId!))) {
-            changed = true;
-            await log(`APPLY OK ${item.domain} ← ${label} (${certificateId})`);
-        } else {
-            await fail(`APPLY FAILED ${item.domain}: linkSaasCertificate (${certificateId})`);
-        }
-    }
-    return changed;
-}
-
-// Converts the legacy `urls:` format (one cert per domain, upload + link)
-// to `certificates:` + `apply:`. Entries sharing the same PEM files become a
-// single upload that is linked to every domain.
-function fromLegacyUrls(urls: any[]) {
-    const certificates: CertificateEntry[] = [];
-    const apply: ApplyEntry[] = [];
-    const seen = new Map<string, string>();
-    for (const u of urls) {
-        const key = `${u.cert_pem}|${u.cert_key}`;
-        let name = seen.get(key);
-        if (!name) {
-            name = basename(u.cert_pem);
-            seen.set(key, name);
-            certificates.push({ name, domain: u.domain, cert_pem: u.cert_pem, cert_key: u.cert_key });
-        }
-        apply.push({ domain: u.domain, certificate: name });
-    }
-    return { certificates, apply };
 }
 
 // ----------------------------------------------------------------------------
-// Main
+// apply.yaml
 // ----------------------------------------------------------------------------
 
-async function main(): Promise<number> {
-    const args = Deno.args;
-    const positional = args.filter((a) => !a.startsWith("--"));
-    const flags = args.filter((a) => a.startsWith("--"));
-    const mode = positional[0] ?? "all";
-    const badFlags = flags.filter((f) => f !== "--no-enforce");
-    if (!["upload", "apply", "all"].includes(mode) || positional.length > 1 || badFlags.length) {
-        console.error(`Usage: upload-certificate-checkpoint-wafsaas.ts [upload|apply|all] [--no-enforce]`);
-        return 2;
-    }
-    const noEnforce = flags.includes("--no-enforce");
-    LOG = new Logger(runLogPath("upload-certificates"));
+// Entry of `apply:` in apply.yaml.
+export interface ApplyEntry {
+    domain: string;            // Asset domain (hostname) to link.
+    certificate?: string;      // Certificate name as shown in the portal.
+    certificate_id?: string;   // Or its certificateId.
+}
 
-    // 1. Configuration.
-    const config = await loadYamlFile("certificates.yaml");
-    const { profile: profileName, region: yamlRegion } = readProfileConfig(config, "certificates.yaml");
-    let certificates: CertificateEntry[] = config.certificates ?? [];
-    let apply: ApplyEntry[] = config.apply ?? [];
-    if (!Array.isArray(certificates) || !Array.isArray(apply)) throw new ConfigError("certificates: and apply: must be lists");
-    if (config.urls?.length) {
-        LOG.warn("certificates.yaml uses the legacy `urls:` format — converting to certificates: + apply:");
-        const legacy = fromLegacyUrls(config.urls);
-        certificates = [...certificates, ...legacy.certificates];
-        apply = [...apply, ...legacy.apply];
-    }
-    const names = certificates.map((c) => c?.name);
-    const dup = names.find((n, i) => names.indexOf(n) !== i);
-    if (dup) throw new ConfigError(`duplicate certificate name "${dup}" in certificates:`);
-    const byName = new Map(certificates.map((c) => [c.name, c]));
-    LOG.info(`Mode: ${mode}${noEnforce ? " (--no-enforce)" : ""} — ${certificates.length} certificate(s), ${apply.length} apply entr${apply.length === 1 ? "y" : "ies"}`);
+export type ApplyAction =
+    | { kind: "link"; domain: string; label: string; cert: PlatformCert; replaces: PlatformCert[] }
+    | { kind: "skip"; domain: string; label: string; cert: PlatformCert }
+    | { kind: "error"; domain: string; label: string; reason: string };
 
-    // 2. Login + profile (real region from the API).
-    client = new WafClient({ ...credentialsFromEnv(), logger: LOG });
-    const profile = await client.resolveProfile(profileName, yamlRegion);
-    PROFILE_PID = profile.id;
-    REGION = profile.region;
-    const before = await client.pendingState();
-    if (before.draftChanges > 0) {
-        LOG.warn(`The tenant already has ${before.draftChanges} unpublished change(s) not made by this run — they will be published too, and will not be discarded if the publish fails.`);
-    }
+const HOSTNAME_RE = /^(?:\*\.)?(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
 
-    // 3. Upload and/or apply. Nothing is published per item.
-    let changed = false;
-    let uploaded = new Map<string, string>();
-    if (mode === "upload" || mode === "all") {
-        const r = await uploadCertificates(certificates);
-        uploaded = r.ids;
-        if (r.changed) changed = true;
-    }
-    if (mode === "apply" || mode === "all") {
-        // Not `changed ||= await ...`: that short-circuits and skips apply.
-        if (await applyCertificates(apply, byName, uploaded)) changed = true;
-    }
+function certLabel(c: PlatformCert): string {
+    return c.certificateFileName ? `"${c.certificateFileName}" (${c.certificateId})` : `(no name) ${c.certificateId}`;
+}
 
-    // 4. A single publish + enforce at the end.
-    if (client.dirty) {
-        await fail("A failed call left changes in the draft — NOT publishing.");
-        if (before.draftChanges === 0) {
-            LOG.warn("Discarding this run's draft (successful items included). Fix the errors and re-run: completed items are skipped.");
-            try { await client.discardChanges(); } catch (e) { LOG.error(`discardChanges failed: ${(e as Error).message}`); }
-        } else {
-            LOG.warn("Draft left as is (it also contains changes not made by this run). Review it in the portal before publishing.");
-        }
-    } else if (!changed) {
-        await log("No changes in this run — skipping publish/enforce.");
-    } else if (noEnforce) {
-        await log("--no-enforce: changes left pending. Run enforce-checkpoint-wafsaas.ts when done.");
-    } else {
-        const r = await client.publishAndEnforce();
-        if (r.ok) {
-            await log(`Publish/enforce: ${r.reason}`);
-        } else {
-            await fail(`Publish/enforce failed: ${r.reason}`);
-            if (!r.published && before.draftChanges === 0) {
-                LOG.warn("Discarding this run's unpublished changes...");
-                try { await client.discardChanges(); } catch (e) { LOG.error(`discardChanges failed: ${(e as Error).message}`); }
-            } else if (!r.published) {
-                LOG.warn("Draft left as is (it contains changes not made by this run). Review it in the portal.");
+// Pure: decides what to do with each apply.yaml entry, given the certificates
+// on the platform and (optionally) the domains of the tenant's assets.
+//   link  → linkSaasCertificate(domain, cert)
+//   skip  → already linked to that certificate
+//   error → reported, nothing sent (an unknown certificateId in a link would
+//           unlink the domain in the draft — never sent blind)
+export function planApply(
+    raw: unknown,
+    platform: PlatformCert[],
+    assetDomains: Set<string> | null,
+    now = new Date(),
+): ApplyAction[] {
+    if (!Array.isArray(raw)) return [{ kind: "error", domain: "-", label: "-", reason: "apply: must be a list" }];
+    const seen = new Set<string>();
+    return raw.map((e: any, i): ApplyAction => {
+        const domain = String(e?.domain ?? "").trim().toLowerCase().replace(/\.$/, "");
+        const label = String(e?.certificate ?? e?.certificate_id ?? "?");
+        const err = (reason: string): ApplyAction => ({ kind: "error", domain: domain || `apply[${i}]`, label, reason });
+
+        if (!domain) return err("domain is required");
+        if (/[/:]/.test(domain)) return err(`domain must be a hostname, not a URL ("${e.domain}")`);
+        if (!HOSTNAME_RE.test(domain)) return err(`"${e.domain}" is not a valid hostname`);
+        if (seen.has(domain)) return err("domain listed more than once in apply:");
+        seen.add(domain);
+        const hasName = e?.certificate !== undefined && e?.certificate !== null && String(e.certificate).trim() !== "";
+        const hasId = e?.certificate_id !== undefined && e?.certificate_id !== null && String(e.certificate_id).trim() !== "";
+        if (hasName === hasId) return err("set exactly one of certificate (portal name) or certificate_id");
+        if (assetDomains && !assetDomains.has(domain)) return err(`${domain} is not a domain of any asset in the tenant`);
+
+        let cert: PlatformCert | undefined;
+        if (hasName) {
+            const name = String(e.certificate).trim();
+            const matches = platform.filter((c) => c.certificateFileName === name);
+            if (matches.length === 0) {
+                const ci = platform.find((c) => (c.certificateFileName ?? "").toLowerCase() === name.toLowerCase());
+                return err(`no certificate named "${name}" on the platform${ci ? ` (did you mean "${ci.certificateFileName}"? names are case-sensitive)` : ""}`);
             }
+            if (matches.length > 1) {
+                return err(`${matches.length} certificates are named "${name}" — use certificate_id (${matches.map((c) => c.certificateId).join(", ")})`);
+            }
+            cert = matches[0];
+        } else {
+            const id = String(e.certificate_id).trim();
+            cert = platform.find((c) => c.certificateId === id);
+            if (!cert) return err(`no certificate with id ${id} on the platform`);
         }
-    }
-    LOG.info(`Summary: ${FAILURES} problem(s).`);
-    return FAILURES ? 1 : 0;
-}
 
-if (import.meta.main) {
-    main()
-        .then((code) => Deno.exit(code))
-        .catch((error) => {
-            console.error(error instanceof ConfigError ? `Configuration error: ${error.message}` : `Error: ${error?.message ?? error}`);
-            Deno.exit(error instanceof ConfigError ? 2 : 1);
-        });
-}
+        if (cert.certificateType !== "BYOC") return err(`${certLabel(cert)} is a ${cert.certificateType} certificate — only uploaded (BYOC) certificates can be applied`);
+        const san = (cert.SAN ?? []).map((n) => n.toLowerCase());
+        if (!certCovers(san, domain)) return err(`${certLabel(cert)} does not cover ${domain} (SAN: ${san.join(", ") || "none"})`);
+        const expiry = (cert.certificates ?? []).map((r) => r.expirationDate).filter((d): d is string => !!d).map((d) => new Date(d.endsWith("Z") ? d : `${d}Z`));
+        if (expiry.length && Math.min(...expiry.map((d) => d.getTime())) <= now.getTime()) {
+            return err(`${certLabel(cert)} expired on ${expiry[0].toISOString().slice(0, 10)}`);
+        }
+        const notIssued = (cert.certificates ?? []).filter((r) => r.status !== "ISSUED");
+        if (notIssued.length) return err(`${certLabel(cert)} is not ISSUED (${notIssued.map((r) => `${r.region}: ${r.status}`).join(", ")})`);
 
-// Exported for offline tests only.
-export { certCovers, fromLegacyUrls, loadCertificate, pemBody, pemCerts };
+        if ((cert.domains ?? []).map((d) => d.toLowerCase()).includes(domain)) return { kind: "skip", domain, label, cert };
+        const replaces = platform.filter((c) => c !== cert && (c.domains ?? []).map((d) => d.toLowerCase()).includes(domain));
+        return { kind: "link", domain, label, cert, replaces };
+    });
+}
