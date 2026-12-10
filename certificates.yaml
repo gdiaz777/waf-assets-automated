@@ -3,53 +3,29 @@ configuration:
   region: "eu-west-1"
 
 # ---------------------------------------------------------------------------
-# certificates: what `upload` creates on the platform (createSaasCertificate).
-#   name    → the certificate's name in the portal, chosen by you, and the
-#             reference used by `apply:`. It must be UNIQUE on the platform:
-#             when renewing, give the new certificate a new name
-#             (e.g. "wildcard-example-2027") and point `apply:` to it.
+# Used by upload-certificates-checkpoint-wafsaas.ts (createSaasCertificate).
+# Only uploads: linking certificates to assets is done with apply.yaml.
+#
+#   name    → the certificate's name in the portal, chosen by you; apply.yaml
+#             refers to it. It must be UNIQUE on the platform: when renewing,
+#             give the new certificate a new name (e.g. "wildcard-example-2027")
+#             and point apply.yaml to it.
 #   domain  → an EXISTING asset domain covered by the cert's SAN. The API
-#             requires it, but it does NOT link the cert (that is `apply`).
+#             requires it, but it does NOT link the cert (that is apply.yaml).
 #   PEM:    cert_pem (fullchain: leaf + intermediates) + cert_key (no passphrase)
 #   PFX:    cert_pfx + pfx_password_env (name of the env var with the password,
 #           e.g. defined in .env — keeps the password out of this file)
 # Validated locally before upload: key matches cert, not expired, SAN covers
-# `domain`. Re-running is idempotent: a cert whose leaf is already on the
-# platform is not uploaded again, a domain already linked is not re-linked.
+# `domain`. Re-running is idempotent: a cert already on the platform is not
+# uploaded again.
 # ---------------------------------------------------------------------------
 certificates:
-  - name: "wildcard-example"
+  - name: "wildcard-example-2026"
     domain: "app1.example.com"
     cert_pem: "wildcard.example.com_fullchain.pem"
     cert_key: "wildcard.example.com_privkey.pem"
 
-  # - name: "wildcard-example-pfx"
+  # - name: "wildcard-example-pfx-2026"
   #   domain: "app3.example.com"
   #   cert_pfx: "wildcard.example.com.pfx"
   #   pfx_password_env: "PFX_PASSWORD_WILDCARD_EXAMPLE"
-
-# ---------------------------------------------------------------------------
-# apply: which certificate goes on which asset domain (linkSaasCertificate).
-#   certificate    → `name` from `certificates:` above. The cert may have been
-#                    uploaded in this run, in a previous run or from the
-#                    portal: it is found on the platform by comparing the
-#                    leaf certificate (the local file is needed, it is not
-#                    uploaded again).
-#   certificate_id → alternative for a cert already on the platform when you
-#                    do not have its file: its certificateId (UUID). It must
-#                    be a BYOC cert whose SAN covers the domain.
-# ---------------------------------------------------------------------------
-apply:
-  - domain: "app1.example.com"
-    certificate: "wildcard-example"
-  - domain: "app2.example.com"
-    certificate: "wildcard-example"
-  # - domain: "app5.example.com"
-  #   certificate_id: "00000000-0000-0000-0000-000000000000"
-
-# Legacy format (still accepted, converted to certificates: + apply:):
-# urls:
-#   - url: "https://app1.example.com"
-#     domain: "app1.example.com"
-#     cert_pem: "example.com_fullchain.pem"
-#     cert_key: "example.com_privkey.pem"
