@@ -34,20 +34,22 @@
 // ============================================================================
 
 import { encode as encodeBase64 } from "https://deno.land/std@0.208.0/encoding/base64.ts";
-import { parse as parseYaml } from "jsr:@std/yaml";
+import {
+    ConfigError,
+    credentialsFromEnv,
+    loadYamlFile,
+    Logger,
+    readProfileConfig,
+    runLogPath,
+    WafClient,
+} from "./lib/waf-api.ts";
 
-// Infinity Portal WAF GraphQL endpoint (the double slash is intentional).
-const WAF_GRAPHQL_URL = "https://cloudinfra-gw.portal.checkpoint.com/app/waf//graphql";
-
-const PROFILE_TYPES = ["Docker", "CloudGuardAppSecGateway", "Embedded", "Kubernetes", "AppSecSaaS"];
-
-// Global process state. Filled in inside main() and reused across functions.
-let wafSession: any = null;     // Login response (contains the JWT in data.token).
-let tokenExpiresAt = 0;          // ms epoch. The JWT lasts 30 min; long batches outlive it.
-let PROFILE: string | null = null;       // Target AppSecSaaS profile name.
-let REGION: string | null = null;        // Profile region.
+// Run state, set in main().
+let client: WafClient;                   // Shared API client (token renewal, retries, errors).
+let LOG: Logger = new Logger();           // Console + run log file.
+let REGION: string | null = null;        // Profile's REAL region (from the API, not the YAML).
 let PROFILE_PID: string | null = null;   // Profile UUID.
-let FILEPATH: string | null = null;      // Output log path with timestamp.
+let FAILURES = 0;                        // Items that failed; drives the exit code.
 
 // ----------------------------------------------------------------------------
 // Types
@@ -91,200 +93,22 @@ interface CertInfo {
 }
 
 // ----------------------------------------------------------------------------
-// Generic helpers
+// Logging / API shims
 // ----------------------------------------------------------------------------
 
-async function loadConfig(filename: string) {
-    const configText = await Deno.readTextFile(filename);
-    try {
-        return parseYaml(configText);
-    } catch (error) {
-        console.error("Error parsing YAML:", error);
-        return null;
-    }
-}
-
-// Append to the run log (errors ignored so logging never breaks the flow).
 async function log(line: string) {
-    console.log(line);
-    if (!FILEPATH) return;
-    try {
-        await Deno.writeTextFile(FILEPATH, line + "\n", { append: true });
-    } catch (_error) { /* ignore */ }
+    LOG.info(line);
 }
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-
-// POSTs a GraphQL operation. Returns `data`, or null on HTTP/GraphQL error
-// (the API can answer 200 OK with `errors`).
-async function gql(operationName: string, query: string, variables: Record<string, unknown> = {}, retried = false): Promise<any> {
-    // Renew the JWT 2 minutes before it expires (and once more on a 401).
-    if (wafSession && Date.now() > tokenExpiresAt - 120_000) await relogin();
-    const token = wafSession?.data?.token;
-    try {
-        const response = await fetch(WAF_GRAPHQL_URL, {
-            method: "POST",
-            headers: {
-                "Authorization": `Bearer ${token}`,
-                "Content-Type": "application/json",
-            },
-            body: JSON.stringify({ operationName, variables, query }),
-        });
-        const text = await response.text();
-        let body: any = null;
-        try { body = JSON.parse(text); } catch { /* not JSON */ }
-        if (response.status === 401 && !retried) {
-            console.warn(`${operationName}: HTTP 401 — renewing token and retrying`);
-            tokenExpiresAt = 0;
-            return await gql(operationName, query, variables, true);
-        }
-        if (!response.ok) {
-            console.error(`${operationName} failed. HTTP ${response.status}:`, body ?? text);
-            return null;
-        }
-        if (body?.errors) {
-            console.error(`${operationName} returned errors:`, JSON.stringify(body.errors));
-            return null;
-        }
-        return body?.data ?? null;
-    } catch (error) {
-        console.error(`${operationName} request error:`, error);
-        return null;
-    }
+async function fail(line: string) {
+    FAILURES++;
+    LOG.error(line);
 }
 
-// ----------------------------------------------------------------------------
-// Auth and profile
-// ----------------------------------------------------------------------------
-
-async function wafLogin(url: string, clientId: string, accessKey: string) {
-    try {
-        const response = await fetch(url, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ clientId, accessKey }),
-        });
-        if (response.ok) {
-            const session = await response.json();
-            const ttl = Number(session?.data?.expiresIn ?? 1800);
-            tokenExpiresAt = Date.now() + ttl * 1000;
-            console.log(`Login successful (token valid ${Math.round(ttl / 60)} min)`);
-            return session;
-        }
-        console.error("Login failed with status:", response.status);
-        console.error("Error details:", await response.text());
-    } catch (error) {
-        console.error("Error during WAF login:", error);
-    }
-    return null;
-}
-
-async function relogin() {
-    const session = await wafLogin(Deno.env.get("WAFAUTHURL")!, Deno.env.get("WAFKEY")!, Deno.env.get("WAFSECRET")!);
-    if (session) wafSession = session;
-}
-
-// Resolves the profile UUID from its name (PROFILE).
-async function wafProfiles() {
-    const data = await gql(
-        "ProfilesName",
-        "query ProfilesName($matchSearch: String, $filters: ProfileFilter, $paging: Paging, $sortBy: SortBy) {\n  getProfiles(\n    matchSearch: $matchSearch\n    filters: $filters\n    paging: $paging\n    sortBy: $sortBy\n  ) {\n    id\n    name\n    __typename\n  }\n}\n",
-    );
-    const profiles = data?.getProfiles?.map((p: any) => ({ id: p.id, name: p.name })) ?? [];
-    const match = profiles.find((p: any) => p.name === PROFILE);
-    if (match) {
-        console.log(`Matching profile found: ${match.name} with ID ${match.id}`);
-        return match.id;
-    }
-    console.error(`No profile found with the name "${PROFILE}". Available:`, profiles.map((p: any) => p.name));
-    return null;
-}
-
-// ----------------------------------------------------------------------------
-// Publish / enforce
-// ----------------------------------------------------------------------------
-
-// Publishes pending changes (asynchronous). Returns the publish task id.
-async function asyncPublishChanges(): Promise<string | null> {
-    const data = await gql(
-        "asyncPublishChanges",
-        "mutation asyncPublishChanges($profileTypes: [ProfileType!], $skipNginxValidation: Boolean) {\n  asyncPublishChanges(\n    profileTypes: $profileTypes\n    skipNginxValidation: $skipNginxValidation\n  )\n}\n",
-        { profileTypes: PROFILE_TYPES },
-    );
-    return data?.asyncPublishChanges ?? null;
-}
-
-// Pushes the published policy to the enforcement points. Returns a Task.
-async function enforcePolicy() {
-    const data = await gql(
-        "enforcePolicy",
-        "mutation enforcePolicy($profilesIds: [ID!], $profileTypes: [ProfileType!]) {\n  enforcePolicy(profilesIds: $profilesIds, profileTypes: $profileTypes) {\n    id\n    tenantId\n    type\n    status\n    startTime\n    endTime\n    message\n    errorCode\n    referenceId\n    __typename\n  }\n}\n",
-        { profilesIds: [], profileTypes: PROFILE_TYPES },
-    );
-    return data?.enforcePolicy ?? null;
-}
-
-async function getTask(taskId: string) {
-    const data = await gql(
-        "Task",
-        "query Task($id: ID!) {\n  getTask(id: $id) {\n    id\n    type\n    status\n    message\n    errorCode\n    taskData {\n      publishData {\n        isValid\n        errors { message }\n        warnings { message }\n        isNginxErrors\n      }\n    }\n  }\n}\n",
-        { id: taskId },
-    );
-    return data?.getTask ?? null;
-}
-
-// Polls a task until it leaves InProgress (or the timeout expires).
-async function waitForTask(taskId: string, timeoutMs = 10 * 60_000, intervalMs = 2000) {
-    console.log("Waiting for task:", taskId);
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-        const task = await getTask(taskId);
-        const status = task?.status;
-        console.log(`Task ${task?.type ?? ""} status:`, status);
-        if (status && status !== "InProgress") return task;
-        await sleep(intervalMs);
-    }
-    console.error(`Task ${taskId} did not finish within ${timeoutMs / 1000}s`);
-    return null;
-}
-
-// Same sequence as the portal: publish → wait for the PublishPolicy task to
-// succeed (validation) → enforce → wait for the EnforcePolicy task.
-// Enforcing before the publish task finishes enforces the OLD state and
-// leaves the cert in "Certificate issued. Enforce policy to proceed".
-async function publishAndEnforce(): Promise<boolean> {
-    await log("Publishing changes...");
-    const publishTaskId = await asyncPublishChanges();
-    if (!publishTaskId) {
-        await log("Publish failed (no task id)");
-        return false;
-    }
-    const publishTask = await waitForTask(publishTaskId);
-    const publishData = publishTask?.taskData?.publishData;
-    if (publishTask?.status !== "Succeeded" || publishData?.isValid === false) {
-        await log(`Publish did not succeed: status=${publishTask?.status} message=${publishTask?.message ?? ""} errors=${JSON.stringify(publishData?.errors ?? [])}`);
-        return false;
-    }
-    if (publishData?.warnings?.length) {
-        await log(`Publish warnings: ${JSON.stringify(publishData.warnings)}`);
-    }
-
-    await log("Enforcing policy...");
-    const enforce = await enforcePolicy();
-    if (!enforce?.id) {
-        await log("Enforce failed (no task id)");
-        return false;
-    }
-    const enforceTask = await waitForTask(enforce.id);
-    await log(`Enforce finished: ${enforceTask?.status ?? "unknown"}`);
-    return enforceTask?.status === "Succeeded";
-}
-
-// Discards the tenant draft. Rollback when publish fails.
-async function discardChanges() {
-    const data = await gql("discardChanges", "mutation discardChanges {\n  discardChanges\n}\n");
-    console.log("discardChanges:", data?.discardChanges);
-    return data?.discardChanges ?? null;
+// Per-item API calls: errors are logged and returned as null so one failing
+// certificate does not stop the batch.
+function gql(operationName: string, query: string, variables: Record<string, unknown> = {}): Promise<any> {
+    return client.tryGql(operationName, query, variables);
 }
 
 // ----------------------------------------------------------------------------
@@ -650,12 +474,12 @@ async function uploadCertificates(entries: CertificateEntry[]) {
         try {
             cert = await loadCertificate(entry);
         } catch (error) {
-            await log(`UPLOAD FAILED ${entry.name}: ${(error as Error).message}`);
+            await fail(`UPLOAD FAILED ${entry.name}: ${(error as Error).message}`);
             continue;
         }
         for (const w of cert.warnings) await log(`WARNING ${entry.name}: ${w}`);
         if (!certCovers(cert.info.names, entry.domain)) {
-            await log(`UPLOAD FAILED ${entry.name}: domain ${entry.domain} is not covered by the certificate (${cert.info.names.join(", ")})`);
+            await fail(`UPLOAD FAILED ${entry.name}: domain ${entry.domain} is not covered by the certificate (${cert.info.names.join(", ")})`);
             continue;
         }
 
@@ -668,25 +492,26 @@ async function uploadCertificates(entries: CertificateEntry[]) {
 
         const publicKey = await getEncryptionPublicKey(PROFILE_PID!, REGION!);
         if (!publicKey) {
-            await log(`UPLOAD FAILED ${entry.name}: no public key`);
+            await fail(`UPLOAD FAILED ${entry.name}: no public key`);
             continue;
         }
         const encrypted = await encryptPrivateKey(cert.key, publicKey);
         if (!encrypted.encryptedData || !encrypted.encryptedKey) {
-            await log(`UPLOAD FAILED ${entry.name}: encryption error`);
+            await fail(`UPLOAD FAILED ${entry.name}: encryption error`);
             continue;
         }
 
-        const certificateId = await createSaasCertificate(
-            PROFILE_PID!,
-            REGION!,
-            entry.domain,
-            encrypted.encryptedData,
-            encrypted.encryptedKey,
-            cert,
-        );
+        const certificateId = await client.guardedMutation(`createSaasCertificate ${entry.name}`, () =>
+            createSaasCertificate(
+                PROFILE_PID!,
+                REGION!,
+                entry.domain,
+                encrypted.encryptedData,
+                encrypted.encryptedKey,
+                cert,
+            ));
         if (!certificateId) {
-            await log(`UPLOAD FAILED ${entry.name}: createSaasCertificate`);
+            await fail(`UPLOAD FAILED ${entry.name}: createSaasCertificate`);
             continue;
         }
         ids.set(entry.name, certificateId);
@@ -697,7 +522,9 @@ async function uploadCertificates(entries: CertificateEntry[]) {
 }
 
 // Resolves the certificateId of an `apply:` entry:
-//   - certificate_id → used as is.
+//   - certificate_id → must be a BYOC certificate on the platform usable for
+//                      the domain (never sent blind: an unknown id unlinks
+//                      the domain in the draft, see guardedMutation).
 //   - certificate    → id from this run's upload, or else search the platform
 //                      for the leaf of that `certificates:` entry among the
 //                      certs usable for the target domain.
@@ -706,7 +533,13 @@ async function resolveCertificateId(
     byName: Map<string, CertificateEntry>,
     uploaded: Map<string, string>,
 ): Promise<string | null> {
-    if (item.certificate_id) return item.certificate_id;
+    if (item.certificate_id) {
+        const usable = await listSaasCertificates(item.domain, REGION!);
+        if (!usable.some((c) => c.certificateId === item.certificate_id)) {
+            throw new Error(`certificate_id ${item.certificate_id} is not a BYOC certificate on the platform that covers ${item.domain}`);
+        }
+        return item.certificate_id;
+    }
     if (!item.certificate) throw new Error("entry has neither certificate nor certificate_id");
 
     const entry = byName.get(item.certificate);
@@ -736,11 +569,11 @@ async function applyCertificates(
         try {
             certificateId = await resolveCertificateId(item, byName, uploaded);
         } catch (error) {
-            await log(`APPLY FAILED ${item.domain}: ${(error as Error).message}`);
+            await fail(`APPLY FAILED ${item.domain}: ${(error as Error).message}`);
             continue;
         }
         if (!certificateId) {
-            await log(`APPLY FAILED ${item.domain}: certificate "${label}" not found on the platform for this domain (not uploaded, or its SAN does not cover the domain)`);
+            await fail(`APPLY FAILED ${item.domain}: certificate "${label}" not found on the platform for this domain (not uploaded, or its SAN does not cover the domain)`);
             continue;
         }
         // Already linked → nothing to do (keeps re-runs from triggering a
@@ -750,11 +583,11 @@ async function applyCertificates(
             await log(`APPLY SKIPPED ${item.domain}: already linked to ${label} (${certificateId})`);
             continue;
         }
-        if (await linkSaasCertificate(item.domain, certificateId)) {
+        if (await client.guardedMutation(`linkSaasCertificate ${item.domain}`, () => linkSaasCertificate(item.domain, certificateId!))) {
             changed = true;
             await log(`APPLY OK ${item.domain} ← ${label} (${certificateId})`);
         } else {
-            await log(`APPLY FAILED ${item.domain}: linkSaasCertificate (${certificateId})`);
+            await fail(`APPLY FAILED ${item.domain}: linkSaasCertificate (${certificateId})`);
         }
     }
     return changed;
@@ -784,41 +617,46 @@ function fromLegacyUrls(urls: any[]) {
 // Main
 // ----------------------------------------------------------------------------
 
-async function main() {
+async function main(): Promise<number> {
     const args = Deno.args;
-    const mode = args.find((a) => !a.startsWith("--")) ?? "all";
-    const noEnforce = args.includes("--no-enforce");
-    if (!["upload", "apply", "all"].includes(mode)) {
-        console.error(`Unknown mode "${mode}". Usage: upload-certificate-checkpoint-wafsaas.ts [upload|apply|all] [--no-enforce]`);
-        Deno.exit(2);
+    const positional = args.filter((a) => !a.startsWith("--"));
+    const flags = args.filter((a) => a.startsWith("--"));
+    const mode = positional[0] ?? "all";
+    const badFlags = flags.filter((f) => f !== "--no-enforce");
+    if (!["upload", "apply", "all"].includes(mode) || positional.length > 1 || badFlags.length) {
+        console.error(`Usage: upload-certificate-checkpoint-wafsaas.ts [upload|apply|all] [--no-enforce]`);
+        return 2;
     }
-
-    const now = new Date();
-    const p = (n: number) => String(n).padStart(2, "0");
-    FILEPATH = `./${now.getFullYear()}-${p(now.getMonth() + 1)}-${p(now.getDate())}-${p(now.getHours())}-${p(now.getMinutes())}_upload-certificates_output.log`;
+    const noEnforce = flags.includes("--no-enforce");
+    LOG = new Logger(runLogPath("upload-certificates"));
 
     // 1. Configuration.
-    const config: any = await loadConfig("certificates.yaml");
-    if (!config) return;
-    PROFILE = config.configuration?.profile;
-    REGION = config.configuration?.region;
-    console.log("Profile and Region loaded:", PROFILE, REGION, "| mode:", mode, noEnforce ? "| --no-enforce" : "");
-
+    const config = await loadYamlFile("certificates.yaml");
+    const { profile: profileName, region: yamlRegion } = readProfileConfig(config, "certificates.yaml");
     let certificates: CertificateEntry[] = config.certificates ?? [];
     let apply: ApplyEntry[] = config.apply ?? [];
+    if (!Array.isArray(certificates) || !Array.isArray(apply)) throw new ConfigError("certificates: and apply: must be lists");
     if (config.urls?.length) {
-        console.warn("certificates.yaml uses the legacy `urls:` format — converting to certificates: + apply:");
+        LOG.warn("certificates.yaml uses the legacy `urls:` format — converting to certificates: + apply:");
         const legacy = fromLegacyUrls(config.urls);
         certificates = [...certificates, ...legacy.certificates];
         apply = [...apply, ...legacy.apply];
     }
+    const names = certificates.map((c) => c?.name);
+    const dup = names.find((n, i) => names.indexOf(n) !== i);
+    if (dup) throw new ConfigError(`duplicate certificate name "${dup}" in certificates:`);
     const byName = new Map(certificates.map((c) => [c.name, c]));
+    LOG.info(`Mode: ${mode}${noEnforce ? " (--no-enforce)" : ""} — ${certificates.length} certificate(s), ${apply.length} apply entr${apply.length === 1 ? "y" : "ies"}`);
 
-    // 2. Login + profile.
-    wafSession = await wafLogin(Deno.env.get("WAFAUTHURL")!, Deno.env.get("WAFKEY")!, Deno.env.get("WAFSECRET")!);
-    if (!wafSession) return;
-    PROFILE_PID = await wafProfiles();
-    if (!PROFILE_PID) return;
+    // 2. Login + profile (real region from the API).
+    client = new WafClient({ ...credentialsFromEnv(), logger: LOG });
+    const profile = await client.resolveProfile(profileName, yamlRegion);
+    PROFILE_PID = profile.id;
+    REGION = profile.region;
+    const before = await client.pendingState();
+    if (before.draftChanges > 0) {
+        LOG.warn(`The tenant already has ${before.draftChanges} unpublished change(s) not made by this run — they will be published too, and will not be discarded if the publish fails.`);
+    }
 
     // 3. Upload and/or apply. Nothing is published per item.
     let changed = false;
@@ -834,25 +672,43 @@ async function main() {
     }
 
     // 4. A single publish + enforce at the end.
-    if (!changed) {
+    if (client.dirty) {
+        await fail("A failed call left changes in the draft — NOT publishing.");
+        if (before.draftChanges === 0) {
+            LOG.warn("Discarding this run's draft (successful items included). Fix the errors and re-run: completed items are skipped.");
+            try { await client.discardChanges(); } catch (e) { LOG.error(`discardChanges failed: ${(e as Error).message}`); }
+        } else {
+            LOG.warn("Draft left as is (it also contains changes not made by this run). Review it in the portal before publishing.");
+        }
+    } else if (!changed) {
         await log("No changes in this run — skipping publish/enforce.");
-        return;
-    }
-    if (noEnforce) {
+    } else if (noEnforce) {
         await log("--no-enforce: changes left pending. Run enforce-checkpoint-wafsaas.ts when done.");
-        return;
+    } else {
+        const r = await client.publishAndEnforce();
+        if (r.ok) {
+            await log(`Publish/enforce: ${r.reason}`);
+        } else {
+            await fail(`Publish/enforce failed: ${r.reason}`);
+            if (!r.published && before.draftChanges === 0) {
+                LOG.warn("Discarding this run's unpublished changes...");
+                try { await client.discardChanges(); } catch (e) { LOG.error(`discardChanges failed: ${(e as Error).message}`); }
+            } else if (!r.published) {
+                LOG.warn("Draft left as is (it contains changes not made by this run). Review it in the portal.");
+            }
+        }
     }
-    const ok = await publishAndEnforce();
-    if (!ok) {
-        console.error("Publish/enforce failed. Discarding changes...");
-        await discardChanges();
-    }
+    LOG.info(`Summary: ${FAILURES} problem(s).`);
+    return FAILURES ? 1 : 0;
 }
 
 if (import.meta.main) {
     main()
-        .then(() => console.log("done"))
-        .catch((error) => console.error("Error:", error));
+        .then((code) => Deno.exit(code))
+        .catch((error) => {
+            console.error(error instanceof ConfigError ? `Configuration error: ${error.message}` : `Error: ${error?.message ?? error}`);
+            Deno.exit(error instanceof ConfigError ? 2 : 1);
+        });
 }
 
 // Exported for offline tests only.

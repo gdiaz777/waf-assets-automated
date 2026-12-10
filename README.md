@@ -9,7 +9,7 @@ This repository contains three Deno/TypeScript scripts to automate the managemen
 - `upload-certificate-checkpoint-wafsaas.ts` — uploads BYOC (Bring Your Own Cert) certificates from `certificates.yaml`.
 - `enforce-checkpoint-wafsaas.ts` — standalone publish + enforce helper, useful to apply pending changes left from a previous run (e.g. when the portal shows *"Certificate issued. Enforce policy to proceed."*).
 
-Both speak the GraphQL API of the Infinity Portal (`/app/waf/graphql`) and consume credentials from the `.env` file.
+All three use the shared client in `lib/waf-api.ts` to talk to the GraphQL API of the Infinity Portal (`/app/waf/graphql`), and read their credentials from the `.env` file.
 
 > **Note about the API**: this code follows the current API shape verified against the portal. The old mutations `addSensitiveField`, `updateDomainCertificate` and `publishChanges` have been replaced by `createSaasCertificate`, `linkSaasCertificate` and `asyncPublishChanges` respectively. The public Postman collection in `CheckPointSW/infinitynext-mgmt-api-resources` may be out of date.
 
@@ -38,24 +38,48 @@ dotenvx --version
 
 ### 1. `deploy-assets-checkpoint-waf-saas.ts`
 
-Deploys assets to the configured AppSecSaaS profile. For each asset in the YAML:
+```bash
+dotenvx run -- deno run -A deploy-assets-checkpoint-waf-saas.ts [--dry-run] [--no-enforce]
+```
 
-1. Checks whether it already exists (`getWafAssets` with the `class: ["workload"]` filter). If it exists, the asset is skipped.
-2. Pre-flights `validateName` to verify the name does not collide with another object.
-3. Creates the asset with `newAssetByWizard`, choosing between an own certificate (BYOC) or a WAF-managed certificate based on the `owncertificate` flag in the YAML.
-4. **At the end of the loop**, runs `asyncPublishChanges` + `enforcePolicy` ONCE to publish all the new assets in a single batch (large-load optimization).
+1. **Local validation** of `assets.yaml` before any API call. An invalid entry is reported and skipped; the rest of the batch goes on. The checks:
+   - `name` is required and unique in the file;
+   - `domain` is one or more `http(s)://` URLs (comma-separated string or YAML list), normalised to a lowercase host with no trailing `/`, and not repeated across entries;
+   - `owncertificate` is a real boolean (`"yes"` is rejected);
+   - `upstream` is a URL;
+   - `host` is a valid hostname.
+2. **Plan** against the tenant (`getWafAssets`, paginated), printed before doing anything:
+
+   | Plan line | Meaning |
+   |-----------|---------|
+   | `CREATE` | New asset (BYOC or CPManaged according to `owncertificate`). |
+   | `EXISTS` | An asset with that name exists → skipped. Differences in upstream or URLs are reported as warnings but **never changed**. |
+   | `HOST` | The asset exists and `host` differs from the current Host header → it is updated (`updateWebApplicationProxySetting`). |
+   | `CONFLICT` | A URL already belongs to **another** asset → not created (the backend would reject it or mix up two apps). |
+
+3. `--dry-run` stops here, changing nothing.
+4. Executes the plan:
+   - `validateName`, then `newAssetByWizard` for each new asset;
+   - the optional Host header for new assets, and the update for existing ones.
+
+   A failure on one asset does not stop the batch.
+5. **A single publish + enforce at the end** (`--no-enforce` leaves the changes pending for `enforce-checkpoint-wafsaas.ts`).
+
+The real region of the profile is always used. If `configuration.region` differs, the script warns and ignores it.
+
+If the tenant already had unpublished changes before the run (for example, someone working in the portal), the script warns that they will be published too, and never discards them.
 
 #### Key functions
 
-- `loadConfig(filename)` — loads and parses a YAML file.
-- `wafLogin(url, clientId, accessKey)` — authenticates against the Infinity Portal and returns the JWT.
-- `wafProfiles()` — resolves the profile UUID from its name.
-- `getWafAssets(matchSearch)` — lists existing assets (replaces the old `getAssets`).
-- `validateName(name)` — name uniqueness pre-flight.
-- `newAssetByWizard(...)` — single creation function, parameterised with `ownCertificate: boolean`. Internally sends `saasCertificateType: "BYOC"` or `"CPManaged"`.
-- `setHostHeader(assetId, host)` — applies the optional Host header rewrite via `updateWebApplicationProxySetting` (only invoked when `host` is provided in the YAML).
-- `asyncPublishChanges()`, `getUnenforcedPublishedSessions()`, `waitForPublishedSession()`, `enforcePolicy()`, `waitForTask(id)`, `publishAndEnforce()` — publish flow. `publishAndEnforce` ALWAYS calls `enforcePolicy` even when the wait for a published session times out, because cert/asset changes can need enforcement without showing up in `getUnenforcedPublishedSessions`.
-- `discardChanges()` — rollback if publish fails.
+- `validateAssets(raw)` / `normalizeUrl(url)`: local validation.
+- `buildPlan(desired, existing)`: the plan described above (pure, unit-tested).
+- `newAssetByWizard(...)`: same payload as the portal wizard:
+  - `saasCertificateType: "BYOC"` or `"CPManaged"`;
+  - `stage: "Staging"`;
+  - source identification via `XForwardedFor`;
+  - WebApplication practice in Learn mode;
+  - API protection disabled.
+- `setHostHeader(...)`: adds or updates the `isSetHeader` + `setHeader=Host:<value>` proxy settings.
 
 ### 2. `upload-certificate-checkpoint-wafsaas.ts`
 
@@ -82,7 +106,17 @@ Upload steps per certificate:
 4. Asks for the RSA public key (`getPublicKey`, `sensitiveFieldName: "nexusCertificate"`) and encrypts the private key with **AES-CBC + RSA-OAEP**.
 5. `createSaasCertificate` → `certificateId`. The `domain` field is mandatory but does not link the certificate. An upload alone already leaves pending changes in the session, so it needs publish + enforce too.
 
-Apply checks locally that the certificate covers the domain, skips domains already linked to that certificate (a re-run with no changes does no publish/enforce), and otherwise resolves each entry to a `certificateId` (explicit `certificate_id`, or the leaf of a `certificates:` entry looked up with `listSaasCertificates(domain)` + `getFile`) and calls `linkSaasCertificate(domain, certificateId)`. Linking a domain to a different certificate replaces the previous one (the old certificate stays on the platform, unlinked).
+For each entry, apply:
+1. checks locally that the certificate covers the domain;
+2. skips domains already linked to that certificate, so a rerun with no changes does no publish/enforce;
+3. resolves the entry to a `certificateId`, either:
+   - from the leaf of a `certificates:` entry, looked up with `listSaasCertificates(domain)` + `getFile`, or
+   - from an explicit `certificate_id`, which must be a BYOC certificate on the platform that covers the domain;
+4. calls `linkSaasCertificate(domain, certificateId)`.
+
+Linking a domain to a different certificate replaces the previous one; the old certificate stays on the platform, unlinked.
+
+> **Why `certificate_id` is checked first**: `linkSaasCertificate` with an unknown id fails with a generic back-end error, **and** it unlinks the domain from its current certificate in the draft. Publishing that draft would leave the domain without a certificate. See *Failures that leave residue* below.
 
 **Long runs**: the login token lasts 30 minutes; the script renews it automatically 2 minutes before expiry and retries once on HTTP 401, so batches of hundreds of certificates do not break halfway.
 
@@ -95,7 +129,50 @@ Apply checks locally that the certificate covers the domain, skips domains alrea
 - `createSaasCertificate(...)` — creates the certificate object (replaces the old `addSensitiveField`).
 - `linkSaasCertificate(domain, certificateId)` — links cert ↔ domain (replaces the old `updateDomainCertificate`). Also used to reuse an existing certificate.
 - `listSaasCertificates(domain, region)` + `getFilePem(fileId)` — certificates usable for a domain (SAN/wildcard match) and their stored PEM.
-- `publishAndEnforce()` — publish → wait publish task → enforce → wait enforce task.
+
+### 3. `enforce-checkpoint-wafsaas.ts`
+
+```bash
+dotenvx run -- deno run -A enforce-checkpoint-wafsaas.ts [--status] [--force]
+```
+
+- *(no flag)*: publishes only if there are draft changes, and enforces only if something is pending:
+  - draft changes → publish, then enforce;
+  - only "published, not enforced" → enforce only;
+  - nothing pending → does nothing.
+- `--status`: shows the draft count and the published-not-enforced count, and changes nothing.
+- `--force`: enforces even if nothing is reported as pending. Useful when the portal shows *"Certificate issued. Enforce policy to proceed."*.
+
+### Shared client: `lib/waf-api.ts`
+
+| Behaviour | Detail |
+|-----------|--------|
+| Token | Renewed 2 minutes before it expires (the JWT lasts 30 minutes). On HTTP 401, one re-login and retry. |
+| Timeouts | 60 s per request. |
+| Error detection | GraphQL errors arriving with HTTP 200, and non-JSON bodies (for example a gateway 502 HTML page), become a clear error. |
+| Queries | Retried on network errors and 5xx. |
+| Mutations | **Never** retried, because a retry could duplicate the change. |
+| Publish in progress | While a publish is running with the same API key, some operations (for example `listSaasCertificates`) are rejected with *"current session is publishing"*. Every operation waits and retries (5 s × 12), mutations included, because the backend rejected the call before processing it. |
+| Task polling | Never takes an error for "finished". |
+| `publishAndEnforce` | Follows the portal order: `asyncPublishChanges` → wait for the `PublishPolicy` task (`Succeeded` and `isValid`) → `enforcePolicy` → wait for the `EnforcePolicy` task. |
+| Failed-mutation check (`guardedMutation`) | After a failed mutation, compares the number of draft changes before and after. If it grew, or cannot be checked, the run is marked *dirty*. |
+
+### Failures that leave residue
+
+The backend can return an error and **still** leave a change in the draft. One case was observed: `linkSaasCertificate` with an unknown id.
+
+In that situation `deploy` and `upload`:
+- do **not** publish;
+- discard the draft if it only contained this run's changes. Successful items from the same run are discarded too, but a rerun creates them again, because the scripts are idempotent;
+- leave the draft untouched if it already had other people's changes, and ask you to review it in the portal.
+
+### Exit codes (all three scripts)
+
+| Code | Meaning |
+|------|---------|
+| `0` | Everything OK (including "nothing to do"). |
+| `1` | At least one item failed, a conflict was found, or the publish/enforce failed. The last line of the run is a summary. |
+| `2` | Configuration or usage error (missing `.env` variables, malformed YAML, unknown profile, unknown flag). Nothing is touched. |
 
 ---
 
@@ -133,7 +210,7 @@ assets:
 - `profile` — name of the AppSecSaaS profile (not the UUID; the script resolves it).
 - `region` — e.g. `eu-west-1`.
 - `name` — unique asset name.
-- `domain` — one or more URLs separated by comma, each `https://...`.
+- `domain` — one or more URLs (comma-separated string or YAML list), each `https://...`. Normalised (lowercase host, no trailing `/`).
 - `owncertificate`:
   - `true` → BYOC mode (Bring Your Own Cert). The certificate must be uploaded later with the other script. Sent as `saasCertificateType: "BYOC"`.
   - `false` → Check Point–managed certificate (auto-provisioned). Sent as `saasCertificateType: "CPManaged"`.
@@ -192,15 +269,36 @@ Each run produces a timestamped log in the current directory:
 
 - `YYYY-MM-DD-HH-MM_deploy-assets_output.log`
 - `YYYY-MM-DD-HH-MM_upload-certificates_output.log`
+- `YYYY-MM-DD-HH-MM_enforce_output.log`
+
+Tip: run `deploy-assets-checkpoint-waf-saas.ts --dry-run` first to review the plan.
+
+---
+
+## Tests
+
+```bash
+deno test -A tests/
+```
+
+The tests run offline, with no tenant needed:
+- `tests/api_test.ts`: the API client against a local mock:
+  - 401, 5xx, timeouts, GraphQL errors, publish in progress;
+  - task polling;
+  - publish/enforce decisions;
+  - failed-mutation residue.
+- `tests/certs_test.ts`: certificate validation against a throwaway PKI generated with `openssl` (RSA, EC, PKCS#1, CRLF, reordered chains, PFX, expired certificates).
+- `tests/deploy_validation_test.ts`: YAML validation and the deploy plan.
+
+[tests/TEST-PLAN.md](tests/TEST-PLAN.md) lists every case, including the live ones run against a real tenant.
 
 ---
 
 ## Large-load optimization
 
-Both scripts run `publishAndEnforce` **only once at the end of the loop**, not per element. This drastically reduces total runtime when processing tens or hundreds of assets/certificates, because the `publish + enforce + waitForTask` flow can take from 30 seconds to several minutes per iteration. The scripts also:
+The deploy and upload scripts run `publishAndEnforce` **only once at the end of the loop**, not per element. This drastically reduces total runtime when processing tens or hundreds of assets/certificates, because the `publish + enforce + waitForTask` flow can take from 30 seconds to several minutes per iteration. The scripts also:
 
-- Skip assets that already exist (`getWafAssets` + filter by name).
-- Pre-flight with `validateName` before creating.
+- Skip assets that already exist (`getWafAssets`, paginated by 100, + filter by name), certificates already uploaded and links already in place: a rerun with nothing to do does not publish.
 - Accumulate non-fatal errors (a failing cert → log and move on) without aborting the whole batch.
 
 ---
@@ -224,5 +322,5 @@ Both scripts run `publishAndEnforce` **only once at the end of the loop**, not p
 | Publish changes            | `publishChanges` (sync)        | `asyncPublishChanges`         |
 | Enforce policy             | `enforcePolicy`                | `enforcePolicy` (unchanged)   |
 | AES + RSA-OAEP encryption  | same                           | same                          |
-| Name pre-flight            | —                              | `validateName(name, "Asset")` |
+| Name pre-flight            | —                              | `validateName(name, type: Asset)`: only returns false for a name already used by another **asset** (practice or profile names are allowed) |
 | Host header rewrite        | n/a                            | `updateWebApplicationProxySetting` (`isSetHeader` + `setHeader=Host:<value>`) |
