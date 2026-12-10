@@ -132,15 +132,6 @@ function basename(path: string): string {
     return path.split(/[\\/]/).pop() ?? path;
 }
 
-// Generates the timestamp suffix in the format the portal uses for the
-// cert/key file names (e.g. "10-Dec-2026_11:38:40").
-function portalTimestamp(): string {
-    const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-    const d = new Date();
-    const p = (n: number) => String(n).padStart(2, "0");
-    return `${p(d.getDate())}-${months[d.getMonth()]}-${d.getFullYear()}_${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
-}
-
 // Runs the openssl CLI. `input` goes through stdin, so key material never
 // appears in the process list.
 async function runOpenssl(
@@ -282,15 +273,17 @@ async function readPfx(path: string, password: string) {
 }
 
 // Loads one `certificates:` entry from disk, normalised to PEM.
+// The certificate is shown in the portal under `entry.name` (sent as
+// certFileName/keyFileName), so the YAML name is also the display name.
 async function loadCertificate(entry: CertificateEntry): Promise<LoadedCert> {
-    const ts = portalTimestamp();
+    const name = String(entry.name ?? "").trim();
+    if (!name) throw new Error("certificate entry without `name` (it is the name shown in the portal)");
     if (entry.cert_pfx) {
         const password = entry.pfx_password_env ? Deno.env.get(entry.pfx_password_env) ?? "" : "";
         if (entry.pfx_password_env && !password) {
             throw new Error(`env var ${entry.pfx_password_env} (PFX password) is not set`);
         }
         const { leaf, chain, key } = await readPfx(entry.cert_pfx, password);
-        const name = `${basename(entry.cert_pfx)}_${ts}`;
         const m = await prepareMaterial([leaf, ...chain].join("\n"), key, entry.cert_pfx);
         return { ...m, certFileName: name, keyFileName: name };
     }
@@ -304,8 +297,8 @@ async function loadCertificate(entry: CertificateEntry): Promise<LoadedCert> {
     const m = await prepareMaterial(certText, keyText, entry.cert_pem);
     return {
         ...m,
-        certFileName: `${basename(entry.cert_pem)}_${ts}`,
-        keyFileName: `${basename(entry.cert_key)}_${ts}`,
+        certFileName: name,
+        keyFileName: name,
     };
 }
 
@@ -369,6 +362,19 @@ const encryptPrivateKey = async (privateKey: string, publicKeyPem: string) => {
     }
 };
 
+// Turns the backend messages seen in tests into actionable ones.
+function explainCreateError(name: string, message: string): string {
+    if (/already exist/i.test(message)) {
+        return `the name "${name}" is already used by another certificate on the platform. ` +
+            `Certificate names must be unique: when renewing, give the new certificate a new name ` +
+            `(e.g. "${name}-2027") and point apply: to it. (${message})`;
+    }
+    if (/already assigned/i.test(message)) {
+        return `this exact certificate is already on the platform (${message})`;
+    }
+    return message;
+}
+
 // Creates a BYOC certificate object. `domain` is mandatory in the input but
 // does NOT link the certificate: the portal always calls linkSaasCertificate
 // afterwards. Returns the certificateId.
@@ -380,7 +386,7 @@ async function createSaasCertificate(
     encryptedKey: string,
     cert: LoadedCert,
 ): Promise<string | null> {
-    const data = await gql(
+    const data = await client.gql(
         "createSaasCertificate",
         "mutation createSaasCertificate($certificateInput: CreateCertificateInput!) {\n  createSaasCertificate(certificateInput: $certificateInput) {\n    certificateId\n    __typename\n  }\n}\n",
         {
@@ -501,17 +507,23 @@ async function uploadCertificates(entries: CertificateEntry[]) {
             continue;
         }
 
-        const certificateId = await client.guardedMutation(`createSaasCertificate ${entry.name}`, () =>
-            createSaasCertificate(
-                PROFILE_PID!,
-                REGION!,
-                entry.domain,
-                encrypted.encryptedData,
-                encrypted.encryptedKey,
-                cert,
-            ));
+        let certificateId: string | null = null;
+        try {
+            certificateId = await client.guardedMutation(`createSaasCertificate ${entry.name}`, () =>
+                createSaasCertificate(
+                    PROFILE_PID!,
+                    REGION!,
+                    entry.domain,
+                    encrypted.encryptedData,
+                    encrypted.encryptedKey,
+                    cert,
+                ));
+        } catch (error) {
+            await fail(`UPLOAD FAILED ${entry.name}: ${explainCreateError(entry.name, (error as Error).message)}`);
+            continue;
+        }
         if (!certificateId) {
-            await fail(`UPLOAD FAILED ${entry.name}: createSaasCertificate`);
+            await fail(`UPLOAD FAILED ${entry.name}: createSaasCertificate returned no certificateId`);
             continue;
         }
         ids.set(entry.name, certificateId);

@@ -104,7 +104,7 @@ Upload steps per certificate:
    - normalisation: the leaf is the certificate matching the private key and the chain is rebuilt in leaf → intermediate order (a fullchain in the wrong order works, unrelated certs are dropped); CRLF → LF; the key is converted to PKCS#8 (accepts PKCS#1 `RSA PRIVATE KEY`, `EC PRIVATE KEY` with or without `EC PARAMETERS`). RSA and ECDSA certificates are supported; legacy (3DES/RC2) and password-less PFX files too.
 3. Skips the upload if a certificate with the same leaf is already on the platform (idempotent re-runs).
 4. Asks for the RSA public key (`getPublicKey`, `sensitiveFieldName: "nexusCertificate"`) and encrypts the private key with **AES-CBC + RSA-OAEP**.
-5. `createSaasCertificate` → `certificateId`. The `domain` field is mandatory but does not link the certificate. An upload alone already leaves pending changes in the session, so it needs publish + enforce too.
+5. `createSaasCertificate` → `certificateId`. The certificate is created under the YAML `name` (see *Certificate `name`* below). The `domain` field is mandatory but does not link the certificate. An upload alone already leaves pending changes in the session, so it needs publish + enforce too.
 
 For each entry, apply:
 1. checks locally that the certificate covers the domain;
@@ -225,21 +225,27 @@ configuration:
   region: "<region>"
 
 certificates:                       # used by `upload`
-  - name: "<local_id>"              # referenced from apply:
+  - name: "<certificate_name>"      # name shown in the portal; UNIQUE on the platform
     domain: "<existing_asset_domain>"   # required by the API, covered by the SAN; does not link
     cert_pem: "<path_to_fullchain_pem>" # PEM: leaf + intermediates
     cert_key: "<path_to_privkey_pem>"   # PEM: no passphrase
-  - name: "<local_id>"
+  - name: "<certificate_name>"
     domain: "<existing_asset_domain>"
     cert_pfx: "<path_to_pfx>"           # or PFX
     pfx_password_env: "<ENV_VAR>"       # env var holding the PFX password (e.g. in .env)
 
 apply:                              # used by `apply`
   - domain: "<asset_domain>"
-    certificate: "<local_id>"       # name from certificates:
+    certificate: "<certificate_name>"   # name from certificates:
   - domain: "<asset_domain>"
     certificate_id: "<uuid>"        # or an explicit certificateId
 ```
+
+**Certificate `name`:**
+- It is the name the certificate gets in the portal (*Select Certificate* list), and also the reference used in `apply:`. Choose any name you like.
+- It must be **unique on the platform**: uploading a *different* certificate under a name that already exists is rejected by the backend (*"Custom object with name '…' already exist"*), and the script explains it.
+- **Renewals:** a renewed certificate is a new certificate, so give it a **new name** (for example `shop-2027` after `shop-2026`) and point the `apply:` entries to it. The old certificate stays on the platform, unlinked, until you delete it in the portal.
+- Uploading the *same* certificate again is harmless: the script detects it and reuses the existing one (if forced, the backend also refuses it with *"This certificate is already assigned to …"*).
 
 The legacy `urls:` format (`url`/`domain`/`cert_pem`/`cert_key`) is still accepted and converted to `certificates:` + `apply:`; entries sharing the same PEM files are uploaded once and linked to every domain.
 

@@ -136,3 +136,13 @@ Deno.test("certCovers: exact, single-label wildcard, case-insensitive", () => {
 addEventListener("unload", () => {
     try { Deno.removeSync(dir, { recursive: true }); } catch { /* ignore */ }
 });
+
+Deno.test("display name: the YAML name is what the portal shows (PEM and PFX), no timestamp", async () => {
+    assertEquals([ref.certFileName, ref.keyFileName], ["t", "t"]);
+    const p = await pfx("rsa.pfx", "TEST_PFX_PW");
+    assertEquals([p.certFileName, p.keyFileName], ["t", "t"]);
+});
+
+Deno.test("rejects: certificate entry without name", async () => {
+    await assertRejects(() => loadCertificate({ name: "  ", domain: "a.example.test", cert_pem: f("rsa_full.pem"), cert_key: f("rsa.key") }), Error, "without `name`");
+});
